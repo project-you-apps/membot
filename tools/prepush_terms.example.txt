@@ -1,0 +1,45 @@
+# prepush_sweep.py term list -- EXAMPLE ONLY
+#
+# Copy this OUTSIDE the repository and fill it in. Do not commit the filled copy.
+# A scrub list names everything it protects, so the list is more sensitive than
+# any single thing in it.
+#
+#   cp prepush_terms.example.txt ../../prepush_terms.txt
+#   $env:MEMBOT_PREPUSH_TERMS = "D:\path\outside\repo\prepush_terms.txt"
+#
+# One term per line. Blank lines and # comments ignored. Matching is
+# case-insensitive substring, so a short term will produce false positives --
+# that is the correct trade for this job, and a false positive is a DOORWAY:
+# the 2026-11-20 XMP leak was found only while disproving a coincidental match
+# inside deflate bytes. When you dismiss a hit, look at what else is in there.
+#
+# What belongs here:
+#   - customer and prospect names, and their products
+#   - individual people's names, where they are not credited collaborators
+#   - email addresses and account handles
+#   - server hostnames and IP addresses
+#   - internal project codenames not yet public
+#   - directory names that appear only on our machines
+#
+# What does NOT belong here:
+#   - credited collaborators. Their names stay in the history on purpose.
+#   - generic absolute-path and credential shapes. prepush_sweep.py has those
+#     built in, because they are patterns rather than secrets.
+
+# ---- customers and prospects ----
+EXAMPLE-CUSTOMER-NAME
+EXAMPLE-CUSTOMER-PRODUCT
+
+# ---- people ----
+first.last@example.com
+EXAMPLE-PERSON-NAME
+
+# ---- infrastructure ----
+203.0.113.10
+example-host.internal
+
+# ---- internal codenames ----
+EXAMPLE-UNRELEASED-PROJECT
+
+# ---- local directories that should never appear in a published tree ----
+EXAMPLE-LOCAL-DIR-NAME

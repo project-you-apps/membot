@@ -48,6 +48,79 @@ log = logging.getLogger("membot")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# ----------------------------------------------------------------------------------
+# ⭐⭐ THE LIMITS LIVE IN THE GATE, NOT HERE. `cart_gauntlet.Limits` is the single
+# source of truth, because two modules each holding their own copy of a threshold is
+# a drift bug waiting for the day someone retunes one of them.
+#
+# ⚠ The import is SOFT, and that is a deployment decision rather than a preference:
+# `cart_io` is deployed to the droplet, and a hard import would mean a push that
+# shipped the reader without the gate took the server down instead of degrading.
+# ⛔ But a soft import must never be a silent one. `_MANIFEST_LIMIT_SOURCE` travels
+# into every surface result, so a caller can tell a bound enforced by the gate's own
+# numbers from a bound enforced by this module's fallback copy. ⇒ Same rule as
+# everywhere else today: report what was CHECKED, including by whom.
+#
+# `tests/test_gauntlet_limits_do_not_drift.py` fails if the fallback stops matching.
+# ----------------------------------------------------------------------------------
+_MANIFEST_FALLBACK_BYTES = 1 << 20
+_MANIFEST_FALLBACK_DEPTH = 32
+try:
+    from cart_gauntlet import Limits as _GauntletLimits
+    _MANIFEST_BYTE_LIMIT = _GauntletLimits.MAX_MANIFEST_BYTES
+    _MANIFEST_DEPTH_LIMIT = _GauntletLimits.MAX_MANIFEST_DEPTH
+    _MANIFEST_LIMIT_SOURCE = "cart_gauntlet.Limits"
+except ImportError:
+    _MANIFEST_BYTE_LIMIT = _MANIFEST_FALLBACK_BYTES
+    _MANIFEST_DEPTH_LIMIT = _MANIFEST_FALLBACK_DEPTH
+    _MANIFEST_LIMIT_SOURCE = "cart_io fallback (cart_gauntlet not importable)"
+
+
+def _bracket_depth(blob: bytes) -> int:
+    """Nesting depth straight off the bytes, quote- and escape-aware.
+
+    ⛔ Runs BEFORE `json.loads`, because `json.loads` recurses and the recursion is the
+    attack. 400 KB of `[[[[...` exhausts the C stack at a size no byte bound would
+    stop. A depth check that runs after parsing has already lost.
+    """
+    depth = maxd = 0
+    in_str = esc = False
+    for byte in blob:
+        c = chr(byte)
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c in "[{":
+            depth += 1
+            maxd = max(maxd, depth)
+        elif c in "]}":
+            depth -= 1
+    return maxd
+
+
+def _manifest_too_big(man_path: str, man_bytes: int):
+    """Return a `claims` dict explaining the refusal, or None when it is safe to parse."""
+    if man_bytes > _MANIFEST_BYTE_LIMIT:
+        return {"oversized": "%d bytes exceeds the %d-byte limit; NOT PARSED"
+                             % (man_bytes, _MANIFEST_BYTE_LIMIT)}
+    try:
+        with open(man_path, "rb") as fh:
+            blob = fh.read(_MANIFEST_BYTE_LIMIT + 1)
+    except OSError as e:
+        return {"unreadable": str(e)}
+    depth = _bracket_depth(blob)
+    if depth > _MANIFEST_DEPTH_LIMIT:
+        return {"too_deep": "nests %d deep, limit %d; NOT PARSED"
+                            % (depth, _MANIFEST_DEPTH_LIMIT)}
+    return None
+
 # Directories searched when resolving a cartridge by bare name. `is_trusted_directory`
 # gates loading to these, so a pickle cannot be loaded from an arbitrary path.
 CARTRIDGE_DIRS = [
@@ -937,7 +1010,23 @@ def read_surface_unopened(path: str) -> dict:
         "path": path,
         "opened": False,
         "readable": True,
+        # ⛔⛔ `members` IS A DICT KEYED BY NAME, AND A ZIP MAY HOLD TWO MEMBERS WITH THE
+        # SAME NAME. The second assignment overwrites the first, so an archive carrying
+        # two `embeddings.npy` is reported here as carrying one. The condition is not
+        # merely unseen -- it is ERASED by the shape of this result, and no amount of
+        # inspecting `members` can recover it.
+        #   ⇒ Found 2026-11-20 by `tests/gauntlet_corpus.py` on its first run, which is
+        #     the argument for writing a negative-control corpus BEFORE the gate it
+        #     grades. Nothing had looked at this function with a hostile file.
+        #   ⇒ `member_names` below is the archive's own `namelist()`, in order, with
+        #     duplicates intact. It is the authoritative list. `members` is kept because
+        #     callers index it by name and it is convenient for the 99% case.
+        #   ⛔ ANY CODE DECIDING SOMETHING must count `member_names`, never `len(members)`.
+        #     `cart_gauntlet` A05 does its own `namelist()` read for exactly this reason:
+        #     a gate built on this dict could not refuse a duplicate member at all.
         "members": {},
+        "member_names": [],
+        "duplicate_members": [],
         "object_arrays": [],
         "passages": 0,
         "semantic_search": False,
@@ -950,7 +1039,10 @@ def read_surface_unopened(path: str) -> dict:
     try:
         from numpy.lib import format as _npf
         with zipfile.ZipFile(path) as zf:
-            for name in zf.namelist():
+            _names = zf.namelist()
+            out["member_names"] = list(_names)
+            out["duplicate_members"] = sorted({n for n in _names if _names.count(n) > 1})
+            for name in _names:
                 key = name[:-4] if name.endswith(".npy") else name
                 try:
                     with zf.open(name) as fh:
@@ -995,16 +1087,49 @@ def read_surface_unopened(path: str) -> dict:
     man_path = path[:-4] + "_manifest.json" if path.endswith(".npz") else path + "_manifest.json"
     try:
         if os.path.exists(man_path):
-            with open(man_path, encoding="utf-8") as fh:
-                raw = json.load(fh)
+            # ----------------------------------------------------------------------
+            # ⛔ BOUND THE READ BEFORE PARSING IT. Added 2026-11-20 after the gauntlet
+            # corpus built an 8 MB manifest and this function loaded it without
+            # complaint. Real manifests measured across 43 cartridges that day run
+            # 0.1 KB to 1.0 KB, so the bound has ~1,000x headroom and no real cart is
+            # near it.
+            #
+            # ⭐ TWO DIFFERENT OBLIGATIONS, AND THEY MUST NOT BE CONFUSED:
+            #   · the GATE's job is to REFUSE an oversized manifest -- `cart_gauntlet`
+            #     A13 does that, and it is the thing a load path must consult.
+            #   · this function's job is to DESCRIBE, so it must not raise and must not
+            #     pretend. It records `oversized` and declines to parse.
+            # ⇒ A reader that hands an unbounded file to `json.load` has a crash bug
+            #   whether or not a gate stands in front of it. Fixing only the gate would
+            #   leave every direct caller of this function exposed.
+            #
+            # ⚠ `json.load` also RECURSES, so depth is an attack independent of size:
+            #   400 KB of `[[[[...` exhausts the C stack well under the byte bound. The
+            #   depth check therefore runs on the BYTES, before parsing. A depth check
+            #   that runs after parsing has already lost.
+            # ----------------------------------------------------------------------
+            man_bytes = os.path.getsize(man_path)
             man["present"] = True
-            man["written_at"] = raw.get("timestamp")
-            man["claims"] = {
-                "count": raw.get("count"),
-                "version": raw.get("version"),
-                "has_hippocampus": raw.get("has_hippocampus"),
-                "has_per_pattern_meta": raw.get("has_per_pattern_meta"),
-            }
+            man["bytes"] = man_bytes
+            man["limit_source"] = _MANIFEST_LIMIT_SOURCE
+            refusal = _manifest_too_big(man_path, man_bytes)
+            if refusal is not None:
+                # ⛔ NOT PARSED, and the result says so by name rather than by an empty
+                # `claims`. `{}` would be indistinguishable from a manifest that parsed
+                # and happened to claim nothing -- the same distinction as reporting
+                # `populated: None` instead of `{}` elsewhere in this function:
+                # *not knowable by this method* is not *checked and empty*.
+                man["claims"] = refusal
+            else:
+                with open(man_path, "rb") as fh:
+                    raw = json.loads(fh.read(_MANIFEST_BYTE_LIMIT + 1).decode("utf-8"))
+                man["written_at"] = raw.get("timestamp")
+                man["claims"] = {
+                    "count": raw.get("count"),
+                    "version": raw.get("version"),
+                    "has_hippocampus": raw.get("has_hippocampus"),
+                    "has_per_pattern_meta": raw.get("has_per_pattern_meta"),
+                }
     except (OSError, ValueError) as e:
         man["present"] = True
         man["written_at"] = None

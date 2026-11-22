@@ -368,12 +368,12 @@ def build_per_pattern_meta(doc_map: list[tuple[str, int, int]],
     """One per-passage provenance record per entry, in the canonical cart shape.
 
     WHY THIS EXISTS. `/v1/search` has returned `source_file` and `locator.page`
-    since the client API contract was written, and both read from
-    `per_pattern_meta`. This builder never wrote that array, so both fields came
-    back null on every cart it produced -- including the client demo cart,
-    whose API reference shows a filename as its example value. The field existed,
-    was documented to a customer, and read a structure nothing created. Verified
-    2026-11-18 by opening demo-controls-evidence.cart.npz: six arrays, no
+    since the API contract was written, and both read from `per_pattern_meta`.
+    This builder never wrote that array, so both fields came back null on every
+    cart it produced -- including a demo cart whose API reference shows a
+    filename as its example value. The field existed, was documented to a
+    consuming application, and read a structure nothing created. Verified
+    2026-11-18 by opening the demo evidence cart: six arrays, no
     per_pattern_meta.
 
     THE SHAPE IS NOT NEW. It matches what `api/cartbuilder/builder.py` and the
@@ -398,7 +398,10 @@ def build_per_pattern_meta(doc_map: list[tuple[str, int, int]],
                    invent a path the cart does not carry.
       Default is `relative`: it proves the structure *within the evidence set*
       (FY26-Q3/ITGC-01/export.pdf) without disclosing where that set lived on
-      somebody's disk (/home/andy/clients/...).
+      somebody's disk (/home/<user>/clients/...).
+      ⇒ And the placeholder is in angle brackets on purpose. The first version of
+        this line used a real username while explaining why real paths should not
+        be disclosed, and `tools/prepush_sweep.py` caught it on a published commit.
 
     ⓘ `page` is None for every entry. This builder flattens a PDF's pages into one
       string before chunking, so page numbers are genuinely not known here -- and

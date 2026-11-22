@@ -156,3 +156,12 @@ droplet-snapshot-*/
 #   is tracked on their side that is merely untracked on ours.
 .next/
 *.tsbuildinfo
+
+# A filled-in pre-push term list names every customer it protects, so it is more
+# sensitive than anything in it. Keep it OUTSIDE the repo; this is belt and braces.
+# Anchored on the PREFIX, not an extension. `prepush_terms*.txt` would not match
+# `prepush_terms.txt.bak-2026-11-20`, and our own backup convention moves a
+# filename past an extension anchor -- measured in this repo on 2026-11-18, when
+# 14 files including a 465 KB cart were un-ignored by exactly that.
+prepush_terms*
+!tools/prepush_terms.example.txt
