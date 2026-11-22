@@ -52,10 +52,29 @@ TRUSTWORTHINESS
 and asserts each one is found. A sweep that has never been shown to detect
 anything is not evidence. Run it after changing this file.
 
+ADJUDICATION
+------------
+Some findings are correct and still fine to push -- a credited collaborator, a
+fabricated key shape in a doc. `--adjudications` points at a file of signed
+decisions, kept OUTSIDE the repository, one per line, keyed by a hash of the
+finding's content.
+
+  -> It NEVER SUPPRESSES. An adjudicated finding still prints, with the name,
+     the date and the reason, and the verdict carries the count.
+  -> The key is content-bound, so a decision cannot outlive the thing it was
+     about: change the file and the id changes and the finding blocks again.
+  -> A line with no name or no reason is refused at load, and an entry that
+     matches nothing is reported rather than ignored.
+
+No adjudication file means every finding blocks, which is the correct default.
+See tools/prepush_adjudications.example.txt.
+
 Stdlib only. Python 3.8+.
 """
 
 import argparse
+import datetime
+import hashlib
 import os
 import re
 import struct
@@ -401,14 +420,188 @@ def classify(local_findings, remote_findings, remote_known):
     return introduced, pre_existing
 
 
-def report(findings, covered, terms_path, n_terms, remote_known, local_ref, remote_ref):
+# ----------------------------------------------------------------------------------
+# Adjudication.
+#
+# *** AN ADJUDICATION RECORDS A DECISION. IT IS NOT AN IGNORE RULE. ***
+#
+# The need is real: some findings are correct and still fine to push. A collaborator
+# credit is a term hit by construction. A documentation example contains a key
+# SHAPE on purpose. Without somewhere to put those, the only options are editing
+# the term list -- which blinds the sweep everywhere -- or ignoring the verdict,
+# which is how a tool stops being read.
+#
+#   -> So the design constraint is the one `classify` taught: a verdict that blocks
+#      on something a human has already decided about gets the tool switched off,
+#      and a tool that is off protects nothing.
+#
+# FOUR THINGS THAT MAKE THIS A RECORD RATHER THAN A MUTE BUTTON:
+#
+#  1. IT NEVER SUPPRESSES. An adjudicated finding is printed, in its own section,
+#     with who decided, when, and why. The verdict line carries the count. There
+#     is no state of this tool in which a finding is known and not shown.
+#
+#  2. THE KEY IS CONTENT-BOUND. The id is a hash of (surface, where, what,
+#     detail) -- the same tuple `key_of` uses. Change the file's content around
+#     the hit and the id changes and the adjudication stops applying. An
+#     adjudication therefore cannot outlive the thing it was about, which is the
+#     failure mode of every ignore list ever written.
+#
+#  3. WHO AND WHY ARE REQUIRED. A line missing either is a refusal at load time,
+#     not a warning. An unsigned, unexplained adjudication is a suppression with
+#     paperwork, and six months later nobody can tell it from a mistake.
+#
+#  4. UNUSED ADJUDICATIONS ARE REPORTED. An entry matching nothing means either
+#     the leak was fixed -- good, delete the line -- or the content drifted and
+#     you believe you adjudicated something you did not. Both need saying; the
+#     second is dangerous and is otherwise completely silent.
+#
+# AND IT LIVES OUTSIDE THE REPOSITORY, for the same reason the term list does,
+# plus one more: because the file stores a HASH and never the matched text, it is
+# not a second copy of the thing being protected. That is deliberate. A plaintext
+# adjudication file would be a list of this project's secrets with reasons.
+#
+# ONE LINE PER DECISION:
+#   <12-hex id> | <who> | <YYYY-MM-DD> | <reason>            (no expiry)
+#   <12-hex id> | <who> | <YYYY-MM-DD> | until=YYYY-MM-DD | <reason>
+#
+# An `until` in the past does NOT stop blocking. It is reported as expired, which
+# is the only honest reading of a decision whose own author put a date on it.
+# ----------------------------------------------------------------------------------
+
+
+def finding_id(f):
+    """Short, stable, content-bound id for one finding.
+
+    Hashed rather than written out so the adjudication file never contains the
+    matched text. Twelve hex characters is 48 bits -- a collision needs ~16M
+    findings at even odds, and this tool reports tens.
+    """
+    k = "\x1f".join([f.surface, f.where, f.what, f.detail])
+    return hashlib.sha256(k.encode("utf-8")).hexdigest()[:12]
+
+
+def load_adjudications(repo, explicit):
+    """Decisions from outside the repo.
+
+    *** AN ABSENT FILE IS NOT A REFUSAL, and this is the one place that differs
+    from `load_terms`. *** No term list means the sweep reports clean while
+    measuring nothing, which is worse than not running it. No adjudication file
+    means every finding blocks -- the safe direction, and the correct starting
+    state. Demanding one would make a first run impossible.
+    """
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    if os.environ.get("MEMBOT_PREPUSH_ADJUDICATIONS"):
+        candidates.append(os.environ["MEMBOT_PREPUSH_ADJUDICATIONS"])
+    candidates.append(os.path.join(repo, "..", "prepush_adjudications.txt"))
+
+    path = None
+    for c in candidates:
+        if c and os.path.exists(c):
+            path = c
+            break
+    if path is None:
+        return {}, None
+
+    out = {}
+    with open(path, encoding="utf-8") as fh:
+        for n, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) < 4:
+                raise SystemExit(
+                    "REFUSED: %s line %d is not an adjudication.\n"
+                    "  want: <12-hex id> | <who> | <YYYY-MM-DD> | <reason>\n"
+                    "  got : %s" % (path, n, line))
+            fid, who, when = parts[0].lower(), parts[1], parts[2]
+            until = None
+            rest = parts[3:]
+            if rest and rest[0].lower().startswith("until="):
+                until = rest[0].split("=", 1)[1].strip()
+                rest = rest[1:]
+            reason = " | ".join(rest).strip()
+
+            # Each of these is a refusal rather than a skip. A malformed line
+            # that is quietly dropped is an adjudication the author believes is
+            # in force, and they will not look again.
+            if not re.match(r"^[0-9a-f]{12}$", fid):
+                raise SystemExit("REFUSED: %s line %d: '%s' is not a 12-hex finding id."
+                                 % (path, n, parts[0]))
+            if not who:
+                raise SystemExit("REFUSED: %s line %d has no name. An unsigned decision is"
+                                 " not a decision." % (path, n))
+            if not reason:
+                raise SystemExit("REFUSED: %s line %d has no reason. The reason is the whole"
+                                 " point: it is what the next person reads." % (path, n))
+            for label, val in (("decided", when), ("until", until)):
+                if val:
+                    try:
+                        datetime.date.fromisoformat(val)
+                    except ValueError:
+                        raise SystemExit("REFUSED: %s line %d: %s date '%s' is not YYYY-MM-DD."
+                                         % (path, n, label, val))
+            if not when:
+                raise SystemExit("REFUSED: %s line %d has no date." % (path, n))
+            if fid in out:
+                raise SystemExit("REFUSED: %s line %d adjudicates %s twice. Two decisions about"
+                                 " one finding means one of them is stale." % (path, n, fid))
+            out[fid] = {"who": who, "when": when, "until": until, "reason": reason}
+    return out, os.path.abspath(path)
+
+
+def adjudicate(introduced, pre_existing, adj, today=None):
+    """Split the blocking findings by whether a human has signed for them.
+
+    Returns (blocking, signed, expired, unused_ids).
+
+    `pre_existing` is passed in only so an adjudication of an already-published
+    finding counts as USED. Without that, adjudicating a backlog item would
+    report the entry as unused and invite someone to delete it.
+    """
+    today = today or datetime.date.today()
+    blocking, signed, expired = [], [], []
+    seen = set()
+    for f in introduced:
+        a = adj.get(finding_id(f))
+        if a is None:
+            blocking.append(f)
+            continue
+        seen.add(finding_id(f))
+        if a["until"] and datetime.date.fromisoformat(a["until"]) < today:
+            # Still blocks. The author set the date; honouring it is the point.
+            expired.append((f, a))
+            blocking.append(f)
+        else:
+            signed.append((f, a))
+    for f in pre_existing:
+        if finding_id(f) in adj:
+            seen.add(finding_id(f))
+    unused = sorted(set(adj) - seen)
+    return blocking, signed, expired, unused
+
+
+def report(findings, covered, terms_path, n_terms, remote_known, local_ref, remote_ref,
+           adj=None, adj_path=None):
     print("PRE-PUSH SURFACE SWEEP")
     print("  pushing : %s" % local_ref)
     print("  onto    : %s%s" % (remote_ref, "" if remote_known else "   (NOT FETCHED - see below)"))
     print("  terms   : %d from %s" % (n_terms, terms_path))
+    adj = adj or {}
+    if adj_path:
+        print("  signed  : %d adjudication(s) from %s" % (len(adj), adj_path))
+    else:
+        print("  signed  : no adjudication file - every finding blocks")
     print()
     if not remote_known:
-        print("  WARNING: %s could not be read. New-file and commit-message surfaces were")
+        # The missing argument here printed a literal '%s' for as long as this
+        # function has existed. Same shape as the RAISE bug in Robosous 0010:
+        # a format string promising a value nobody passed. Python does not warn.
+        print("  WARNING: %s could not be read. New-file and commit-message surfaces were"
+              % remote_ref)
         print("           NOT covered. Run `git fetch` first: a local ref cannot tell")
         print("           'unchanged' from 'not fetched'.")
         print()
@@ -429,35 +622,100 @@ def report(findings, covered, terms_path, n_terms, remote_known, local_ref, remo
         print("  - %s" % s)
     print()
 
+    # Adjudication applies only to findings that would otherwise block. New
+    # files are not a term hit and never blocked; signing for one would be
+    # meaningless, so they are kept out of the split entirely.
+    real_all = [f for f in introduced if f.surface != "new files"]
+    pre_real = [f for f in pre_existing if f.surface != "new files"]
+    real, signed, expired, unused = adjudicate(real_all, pre_real, adj)
+    signed_ids = {finding_id(f) for f, _a in signed}
+
     if introduced:
         print("INTRODUCED BY THIS PUSH - these are the ones that matter")
         for s in SURFACES:
             for f in by_surface.get(s, []):
                 tag = "[redacted]" if f.redacted else ""
-                print("  %-22s %s" % (s, f.where))
+                mark = "  SIGNED" if finding_id(f) in signed_ids else ""
+                print("  %-22s %s   #%s%s" % (s, f.where, finding_id(f), mark))
                 print("      %s: %s %s" % (f.what, f.detail, tag))
         print()
 
     if pre_existing:
         print("ALREADY PUBLISHED - a backlog, not a blocker for this push")
         for f in pre_existing:
-            print("  %-22s %s   (%s)" % (f.surface, f.where, f.what))
+            print("  %-22s %s   (%s)  #%s"
+                  % (f.surface, f.where, f.what, finding_id(f)))
         print()
 
-    real = [f for f in introduced if f.surface != "new files"]
+    # *** PRINTED, NEVER SUPPRESSED. *** This section is the whole difference
+    # between an adjudication and an ignore rule, so it is not conditional on
+    # anything except there being one.
+    if signed:
+        print("ADJUDICATED - decided by a person, still shown, not blocking")
+        for f, a in signed:
+            print("  #%s  %-22s %s" % (finding_id(f), f.surface, f.where))
+            print("      %s / %s%s" % (a["who"], a["when"],
+                                       ("  until " + a["until"]) if a["until"] else ""))
+            print("      %s" % a["reason"])
+        print()
+
+    if expired:
+        print("ADJUDICATION EXPIRED - these BLOCK again, and that is the author's doing")
+        for f, a in expired:
+            print("  #%s  %-22s %s" % (finding_id(f), f.surface, f.where))
+            print("      %s put an expiry of %s on this. It has passed."
+                  % (a["who"], a["until"]))
+            print("      Decide it again, or fix it. Extending the date is a decision too.")
+        print()
+
+    if unused:
+        # Either the leak is gone -- delete the line -- or the content drifted
+        # and the author thinks a decision is in force that is not. The second
+        # is the dangerous one and nothing else in this tool can see it.
+        print("ADJUDICATIONS THAT MATCHED NOTHING - read these, do not ignore them")
+        for fid in unused:
+            a = adj[fid]
+            print("  #%s  %s / %s" % (fid, a["who"], a["when"]))
+            print("      %s" % a["reason"])
+        print("  An id matches nothing when the finding is GONE (delete the line) or when")
+        print("  the content around it CHANGED (the decision is no longer in force and the")
+        print("  finding is blocking somewhere above under a new id).")
+        print()
+
     new_only = [f for f in introduced if f.surface == "new files"]
     print("VERDICT")
     if real:
         print("  DO NOT PUSH. %d findings INTRODUCED across %d surfaces."
               % (len(real), len({f.surface for f in real})))
     elif new_only:
-        print("  %d new files, and no term or pattern hits introduced." % len(new_only))
+        # *** NOT "no hits introduced" IF ANY WERE SIGNED. *** `real` being empty
+        # used to mean nothing was found. It can now also mean everything found
+        # was adjudicated, and printing the old sentence in that case would be a
+        # false statement in the output -- the exact failure this tool exists to
+        # catch, committed by the tool.
+        if signed:
+            print("  %d new files. %d term or pattern hit(s) WERE introduced and every one"
+                  % (len(new_only), len(signed)))
+            print("  is adjudicated above. Nothing is unaccounted for; nothing is hidden.")
+        else:
+            print("  %d new files, and no term or pattern hits introduced." % len(new_only))
         print("  Review the new files on their own terms -- a file new to a published tree")
         print("  has never been looked at for publication -- then push.")
+    elif signed:
+        print("  %d term or pattern hit(s) were introduced, and all %d are adjudicated"
+              % (len(signed), len(signed)))
+        print("  above with a name, a date and a reason. Nothing blocks this push and")
+        print("  nothing has been suppressed. If a reason reads thin to you now, it will")
+        print("  read thinner to whoever finds the file published.")
     else:
         print("  Nothing introduced on the surfaces listed above. That is not the same as")
         print("  clean: the push is a one-way door, forks and caches outlive a force-push,")
         print("  and residual risk is unquantifiable rather than zero.")
+    if unused:
+        print()
+        print("  %d adjudication(s) matched nothing. That does not block the push and it is"
+              % len(unused))
+        print("  not a clean bill either -- see the section above.")
     if pre_existing:
         print()
         print("  %d finding(s) are already on %s. They do not block this push and they are"
@@ -586,6 +844,106 @@ def self_test():
         intro3, pre3 = classify(same, [], False)
         check("CONTROL: an unreadable remote treats everything as introduced",
               len(intro3) == len(same) and not pre3)
+
+        # ------------------------------------------------------------------
+        print()
+        print("  adjudication - a record, and the controls that keep it one")
+        real = [f for f in findings if f.surface != "new files"]
+        if not real:
+            check("FIXTURE: there is at least one blocking finding to adjudicate", False)
+        else:
+            target = real[0]
+            tid = finding_id(target)
+            check("a finding has a 12-hex id", bool(re.match(r"^[0-9a-f]{12}$", tid)))
+            check("the id is stable across calls", tid == finding_id(target))
+
+            good = {tid: {"who": "Andy", "when": "2026-11-22", "until": None,
+                          "reason": "a credited collaborator, not a customer"}}
+            blk, sgn, exp, unused = adjudicate(real, [], good)
+            check("an adjudicated finding stops blocking", tid not in {finding_id(f) for f in blk})
+            check("and the others still block", len(blk) == len(real) - 1)
+            # *** The claim in the header is "it never suppresses". Asserted,
+            #     not asserted-in-prose: the finding must come back in `signed`.
+            check("NEVER SUPPRESSED: it comes back in the signed list",
+                  len(sgn) == 1 and finding_id(sgn[0][0]) == tid)
+            check("with the name and the reason attached",
+                  sgn[0][1]["who"] == "Andy" and "collaborator" in sgn[0][1]["reason"])
+            check("and it is not reported unused", not unused)
+
+            # *** THE CONTROL THAT MATTERS. *** An adjudication keyed loosely is
+            # a blanket off-switch. One byte of changed context must break it.
+            drifted = Finding(target.surface, target.where, target.what,
+                              target.detail + "x", target.redacted)
+            check("CONTROL: one changed byte of detail changes the id",
+                  finding_id(drifted) != tid)
+            blk2, sgn2, _e2, un2 = adjudicate([drifted], [], good)
+            check("CONTROL: so the adjudication STOPS APPLYING and it blocks again",
+                  len(blk2) == 1 and not sgn2)
+            check("CONTROL: and the now-dangling entry is reported as unused", un2 == [tid])
+
+            # An expiry the author set must be honoured, or the date is decoration.
+            stale = {tid: dict(good[tid], until="2026-01-01")}
+            blk3, sgn3, exp3, _u3 = adjudicate(real, [], stale,
+                                               today=datetime.date(2026, 11, 22))
+            check("CONTROL: an EXPIRED adjudication does not suppress - it blocks",
+                  tid in {finding_id(f) for f in blk3} and not sgn3)
+            check("and is reported as expired rather than as unsigned", len(exp3) == 1)
+            future = {tid: dict(good[tid], until="2027-01-01")}
+            blk4, sgn4, exp4, _u4 = adjudicate(real, [], future,
+                                               today=datetime.date(2026, 11, 22))
+            check("CONTROL: an unexpired one does apply, so the date is read either way",
+                  len(sgn4) == 1 and not exp4 and len(blk4) == len(real) - 1)
+
+            # An adjudication of a backlog item counts as used, or the report
+            # would invite deleting a decision that is doing its job.
+            _b5, _s5, _e5, un5 = adjudicate([], real, good)
+            check("adjudicating an already-published finding counts as USED", not un5)
+
+            # Load-time refusals. Each one is a line someone would otherwise
+            # believe was in force.
+            def refuses(body, label):
+                p = os.path.join(d, "adj-%d.txt" % len(ok))
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+                try:
+                    load_adjudications(repo, p)
+                except SystemExit:
+                    check(label, True)
+                    return
+                check(label, False)
+
+            refuses("%s | | 2026-11-22 | a reason\n" % tid, "REFUSES an unsigned adjudication")
+            refuses("%s | Andy | 2026-11-22 |\n" % tid, "REFUSES one with no reason")
+            refuses("%s | Andy | 22-11-2026 | a reason\n" % tid, "REFUSES a non-ISO date")
+            refuses("notahash | Andy | 2026-11-22 | a reason\n", "REFUSES a malformed id")
+            refuses("%s | A | 2026-11-22 | r\n%s | B | 2026-11-22 | r2\n" % (tid, tid),
+                    "REFUSES the same finding adjudicated twice")
+            refuses("%s | Andy | 2026-11-22 | until=nope | a reason\n" % tid,
+                    "REFUSES a malformed until= date")
+
+            # And the one case that must NOT refuse.
+            # *** The env var is cleared for this check. *** Without that, a
+            # machine with MEMBOT_PREPUSH_ADJUDICATIONS set loads the REAL file
+            # and this control fails for a reason that has nothing to do with
+            # the code -- a test whose result depends on the tester's shell.
+            p = os.path.join(d, "adj-none.txt")
+            saved_env = os.environ.pop("MEMBOT_PREPUSH_ADJUDICATIONS", None)
+            try:
+                loaded, lp = load_adjudications(repo, p)
+            finally:
+                if saved_env is not None:
+                    os.environ["MEMBOT_PREPUSH_ADJUDICATIONS"] = saved_env
+            check("CONTROL: an ABSENT adjudication file is not a refusal - it blocks all",
+                  loaded == {} and lp is None)
+            p2 = os.path.join(d, "adj-ok.txt")
+            with open(p2, "w", encoding="utf-8") as fh:
+                fh.write("# comment\n\n%s | Andy Grossberg | 2026-11-22 | until=2027-01-01 | "
+                         "reason with | a pipe in it\n" % tid)
+            loaded2, _lp2 = load_adjudications(repo, p2)
+            check("a well-formed file loads, including until= and a pipe in the reason",
+                  loaded2[tid]["until"] == "2027-01-01"
+                  and loaded2[tid]["reason"] == "reason with | a pipe in it"
+                  and loaded2[tid]["who"] == "Andy Grossberg")
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -615,6 +973,9 @@ def main():
     ap.add_argument("--local", default="HEAD", help="the ref you are about to push")
     ap.add_argument("--remote", default="origin/main", help="the ref you are pushing onto")
     ap.add_argument("--terms", default=None, help="term list OUTSIDE the repo")
+    ap.add_argument("--adjudications", default=None,
+                    help="signed decisions, OUTSIDE the repo. Absent is fine and means"
+                         " every finding blocks.")
     ap.add_argument("--self-test", action="store_true", help="prove the sweep can detect")
     args = ap.parse_args()
 
@@ -623,6 +984,7 @@ def main():
 
     repo = os.path.abspath(args.repo)
     terms, tpath = load_terms(repo, args.terms)
+    adj, apath = load_adjudications(repo, args.adjudications)
     local_findings, covered, remote_known, _new = sweep(repo, args.local, args.remote, terms)
     remote_findings = []
     if remote_known:
@@ -631,7 +993,8 @@ def main():
         remote_findings, _c, _rk, _n = sweep(repo, args.remote, args.remote, terms)
         remote_findings = [f for f in remote_findings if f.surface != "new files"]
     split = classify(local_findings, remote_findings, remote_known)
-    return report(split, covered, tpath, len(terms), remote_known, args.local, args.remote)
+    return report(split, covered, tpath, len(terms), remote_known, args.local, args.remote,
+                  adj=adj, adj_path=apath)
 
 
 if __name__ == "__main__":

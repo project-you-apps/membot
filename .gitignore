@@ -165,3 +165,9 @@ droplet-snapshot-*/
 # 14 files including a 465 KB cart were un-ignored by exactly that.
 prepush_terms*
 !tools/prepush_terms.example.txt
+
+# A filled-in adjudication file holds no secret text -- only hashes -- but it
+# does enumerate which findings were waved through and by whom, which is a map
+# of this project's accepted exposure. Same prefix anchoring, same reason.
+prepush_adjudications*
+!tools/prepush_adjudications.example.txt

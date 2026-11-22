@@ -1,0 +1,77 @@
+# prepush_sweep.py adjudications -- EXAMPLE ONLY
+#
+# Copy this OUTSIDE the repository and fill it in. Do not commit the filled copy.
+#
+#   cp prepush_adjudications.example.txt ../../prepush_adjudications.txt
+#   $env:MEMBOT_PREPUSH_ADJUDICATIONS = "D:\path\outside\repo\prepush_adjudications.txt"
+#
+# You do not need this file. An absent one means every finding blocks, which is
+# the correct starting state. Create it the first time a finding is genuinely
+# fine to push and you want the decision written down instead of remembered.
+#
+# ============================================================================
+# AN ADJUDICATION IS A RECORD OF A DECISION. IT IS NOT AN IGNORE RULE.
+# ============================================================================
+# The difference is not a matter of intent, it is built in:
+#
+#   - It NEVER SUPPRESSES. The finding still prints, in its own section, with
+#     your name, the date and the reason. There is no setting that hides it.
+#   - The id is a HASH OF THE FINDING'S CONTENT. Change the file around the hit
+#     and the id changes and this line stops applying. A decision cannot outlive
+#     the thing it was about.
+#   - A line with no name or no reason is REFUSED at load. The run stops.
+#   - A line that matches nothing is REPORTED. Either the leak is gone -- delete
+#     the line -- or the content drifted and you believe a decision is in force
+#     that is not. The second one is why this file is read out loud every run.
+#
+# ============================================================================
+# WHY THE ID AND NOT THE TEXT
+# ============================================================================
+# Because a plaintext version of this file would be a list of the project's
+# secrets with reasons attached, which is a worse artifact than anything the
+# sweep is protecting. The hash is enough to match and tells a reader nothing.
+#
+# It also means you CANNOT write a line here from memory. Run the sweep, read
+# the #id off the finding, paste it. That is deliberate: an adjudication you
+# could write without looking at the finding is one written without looking at
+# the finding.
+#
+# ============================================================================
+# FORMAT -- one decision per line
+# ============================================================================
+#   <12-hex id> | <who> | <YYYY-MM-DD> | <reason>
+#   <12-hex id> | <who> | <YYYY-MM-DD> | until=YYYY-MM-DD | <reason>
+#
+# `who`     a person. Not a team, not a role, not "reviewed".
+# date      when YOU decided. Not today's date copied from the line above.
+# until     optional. Past its date the finding BLOCKS AGAIN and the expiry is
+#           reported with your name on it. Use it for anything whose reason is
+#           "not yet" rather than "never" -- a pending fix, a doc about to be
+#           published anyway, a name going public next quarter.
+# reason    what the next person needs in order to agree with you. Pipes are
+#           allowed; everything after the date (or the until=) is the reason.
+#
+# ============================================================================
+# WHAT A GOOD REASON LOOKS LIKE
+# ============================================================================
+# The test is whether it survives being read by someone who did not make the
+# decision, a year later, while something is going wrong.
+#
+#   good  a credited collaborator; their name stays in the history on purpose
+#   good  documentation example, key shape is fabricated and non-functional
+#   good  Supabase project ref, already public in the client's own repo
+#   bad   checked, fine
+#   bad   false positive
+#   bad   not a secret
+#
+# "False positive" is the one to watch. If the sweep matched, it is not a false
+# positive -- the term really is in the file. What you mean is that the term
+# being there is acceptable, and WHY it is acceptable is the whole content of
+# the decision.
+#
+# ============================================================================
+# EXAMPLES -- these ids are fabricated and match nothing. Delete them.
+# ============================================================================
+
+# 000000000000 | Your Name | 2026-11-22 | a credited collaborator, not a customer
+# 111111111111 | Your Name | 2026-11-22 | until=2027-01-01 | ships public in Q1; blocking again after that is correct
