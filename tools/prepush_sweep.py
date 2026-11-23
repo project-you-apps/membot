@@ -599,13 +599,19 @@ def report(findings, covered, terms_path, n_terms, remote_known, local_ref, remo
     if not remote_known:
         # The missing argument here printed a literal '%s' for as long as this
         # function has existed. Same shape as a RAISE bug found the same week in
-        # a client migration: a format string promising a value nobody passed,
-        # in SQL rather than in Python, and neither language warns.
+        # a Postgres migration elsewhere: a format string promising a value
+        # nobody passed, in SQL rather than in Python, and neither warns.
         #
-        # ⚠ The client's product name was in this comment until the sweep
-        #   flagged it on its own first publication. Fixed rather than
-        #   adjudicated: a tool that leaks a customer name while explaining how
-        #   not to leak things has no business shipping.
+        # ⚠ Another project's name was in this comment until the sweep flagged
+        #   it on this file's own first publication. Fixed rather than
+        #   adjudicated: a tool that leaks someone else's project name while
+        #   explaining how not to leak things has no business shipping.
+        #
+        # ⭐ And a scrub names the ARTIFACT, never the RELATIONSHIP. The first
+        #   rewrite of this comment said "a client migration", which scrubbed
+        #   the name and then asserted something untrue about who that party is.
+        #   ⇒ "a Postgres migration" is always safe and always correct;
+        #     "client", "partner" and "customer" are claims that need checking.
         print("  WARNING: %s could not be read. New-file and commit-message surfaces were"
               % remote_ref)
         print("           NOT covered. Run `git fetch` first: a local ref cannot tell")
