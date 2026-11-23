@@ -3175,6 +3175,35 @@ async def rest_sync(request: Request) -> JSONResponse:
         exchanges = data.get("exchanges", [])
         machine = re.sub(r'[^a-zA-Z0-9_\-]', '_', data.get("machine", "unknown"))
 
+        # ⛔⛔ GATE THROUGH _write_blocked. Added 2026-11-22; it was missing from the
+        # day this route was written, and `_refuse_browser_write` above does not
+        # substitute for it -- that gate stops a BROWSER, this one stops a WRITE.
+        #
+        # What was wrong: this route appends caller-supplied JSON into the CARTRIDGE
+        # DIRECTORY, which is where the corpus comes from, and it never consulted
+        # read-only. ⇒ `--read-only` is the flag an operator sets to make a public
+        # deployment safe, and a read-only server wrote through here anyway. Our own
+        # 2026-11-15 note to the fleet said so and nothing changed for a week:
+        #   "It appends caller-supplied JSON into the cartridge directory. ⛔ It does
+        #    not consult --writable, so a read-only server still writes through it."
+        #
+        # ⚠ Our droplet was never exposed by this -- an nginx rule returns 403 for
+        #   /membot/api/(sync|store|save), added 2026-11-15. ⇒ But nginx protects ONE
+        #   machine. Every fleet seat, every delivery and every clone runs this file
+        #   with nothing in front of it, which is what makes this the real fix and
+        #   the proxy rule the stopgap.
+        #
+        # ⭐ Costs Heartbeat nothing, measured two ways on 2026-11-22: startup.bat
+        #   launches its target with `--writable`, and that server reports
+        #   read_only:false. _write_blocked only refuses a read-only server or a
+        #   read-only mount, so a writable sidecar passes untouched.
+        blocked = _write_blocked(_get_session(_rest_seat(request, data.get("session_id", ""))))
+        if blocked:
+            _log_rest(request, "SYNC", f"REFUSED machine={machine}: {blocked}")
+            return JSONResponse(
+                {"status": "error", "error": blocked},
+                status_code=403, headers=_cors_headers())
+
         if not exchanges:
             return JSONResponse({"status": "ok", "appended": 0}, headers=_cors_headers())
 
