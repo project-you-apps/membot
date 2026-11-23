@@ -598,8 +598,14 @@ def report(findings, covered, terms_path, n_terms, remote_known, local_ref, remo
     print()
     if not remote_known:
         # The missing argument here printed a literal '%s' for as long as this
-        # function has existed. Same shape as the RAISE bug in Robosous 0010:
-        # a format string promising a value nobody passed. Python does not warn.
+        # function has existed. Same shape as a RAISE bug found the same week in
+        # a client migration: a format string promising a value nobody passed,
+        # in SQL rather than in Python, and neither language warns.
+        #
+        # ⚠ The client's product name was in this comment until the sweep
+        #   flagged it on its own first publication. Fixed rather than
+        #   adjudicated: a tool that leaks a customer name while explaining how
+        #   not to leak things has no business shipping.
         print("  WARNING: %s could not be read. New-file and commit-message surfaces were"
               % remote_ref)
         print("           NOT covered. Run `git fetch` first: a local ref cannot tell")
