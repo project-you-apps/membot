@@ -1,6 +1,8 @@
 # Membot
 
-**A portable memory store that agents and people read through the same tools, with attribution on every write, and no LLM in the retrieval path.**
+**Long-term memory for AI agents that keeps the reasoning, not just the records. A portable store
+that agents and people read through the same tools, with attribution on every write, corrections
+that supersede rather than overwrite, and no LLM in the search path.**
 
 Membot is an [MCP](https://modelcontextprotocol.io/) server. Point an agent at it and the agent
 gets a searchable store it can read, annotate and extend. Point a person at the same store
