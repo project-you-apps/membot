@@ -9,7 +9,7 @@ gets a searchable store it can read, annotate and extend. Point a person at the 
 through [Vector+ Studio](https://github.com/project-you-apps/vector-plus-studio) and they see the
 same records, the same notes, and the same history.
 
-A **cartridge** — a cart — is one file. It holds passages, their embeddings, and a compact binary
+A **cartridge** (a cart) is one file. It holds passages, their embeddings, and a compact binary
 signature per passage. You can copy it, back it up, hand it to someone, or keep it on a machine
 that never touches the internet. Carts are built either by drag-and-drop in the Vector+ Studio
 front end, or with the Desktop Builder for large local builds and OCR. Both ingest your
@@ -30,7 +30,7 @@ the person who chose it has moved on. Membot has a field for the part that leave
 
 **Your reasoning is yours until you publish it.** A note is born **private**. Nothing else can
 see it until you explicitly share it, because a shared "why" that is on by default is
-surveillance rather than memory. ⇒ People write honestly only when they are not performing.
+surveillance rather than memory. People write more honestly when there's no audience.
 
 **Every write carries who, where and when.** Not an audit log bolted beside the data but an
 invariant in the format. A note written through a web browser and a note written by an agent at
@@ -102,7 +102,7 @@ comes from, not whether it is checked.
 
 ⚠ Watch for it when a mount returns **503**: a TLS failure inside an access check is
 indistinguishable from a permissions outage, and the error will not mention certificates.
-Full diagnosis: [docs/TROUBLESHOOTING-TLS-INTERCEPTION.md](../docs/TROUBLESHOOTING-TLS-INTERCEPTION.md)
+Full diagnosis: [docs/TROUBLESHOOTING-TLS-INTERCEPTION.md](docs/TROUBLESHOOTING-TLS-INTERCEPTION.md)
 
 ---
 
