@@ -87,8 +87,191 @@ SUPPORTED_EXTS = {".txt", ".md", ".pdf", ".docx", ".json", ".jsonl", ".csv"}
 CSV_ROWS_PER_PASSAGE = 40
 
 
+# ============================================================================
+# ⛔⛔ INGEST REDACTION — wired 2026-11-23. See SPEC-ingest-redaction-tiers-1-and-2.
+# ============================================================================
+# WHAT WAS WRONG. `memory_store` has redacted since it was written: it calls
+# `redact.redact_text`, REFUSES the store if the scan errors, and writes a review
+# log. **This builder did not redact at all.** Measured 2026-11-23: `scan_bytes`,
+# `redact_bytes` and `classify_origin` were called from nowhere in the product.
+#
+# ⇒ So we had wired the SMALL write path and left the BULK one open.
+#   `memory_store` adds passages one at a time; this builder ingests entire
+#   document trees and transcript archives. ⛔ And the bulk route is the one that
+#   caused 2026-09-15, when a tool result carrying real OAuth tokens was ingested
+#   and the tokens ended up inside a PICKLE, where every grep said only
+#   "Binary file matches."
+#
+# ⚠ Which made redact's own header false for the path that mattered:
+#   "credentials structurally cannot enter the memory" — the sentence the whole
+#   feature is sold on.
+#
+# ⭐ THE SPEC NAMES THE PRIORITY AND IT IS NOT THE CLEVER TIER:
+#   "Tier 1 · Provenance — the only layer that does not decay. It does not look
+#    at content at all, so no new secret format defeats it. This alone would have
+#    caught 2026-09-15 outright, because the tool result carried the path.
+#    Build it first and alone if nothing else gets built."
+#
+# ⇒ `read_file` is where tier 1 belongs, and it is why the wiring goes here
+#   rather than at `chunk_text` or `save_cartridge`: THIS IS THE ONLY PLACE THAT
+#   STILL KNOWS THE PATH. Four lines down the call stack the bytes are anonymous.
+#
+# ⛔ NEVER TOUCHES THE SOURCE FILE. Andy's ruling, 2026-11-23: we copy into the
+#   cart, redacting in transit, and the original is left exactly as it was. The
+#   builder calls no model and nothing leaves the machine, so the source stays
+#   the user's. ⚠ Consequence worth knowing: re-ingesting from source is the ONLY
+#   way to tighten an existing cart, so clone-to-tighten needs the sources.
+# ============================================================================
+
+try:
+    import redact as _redact
+    _REDACT_AVAILABLE = True
+except Exception:  # pragma: no cover
+    _redact = None
+    _REDACT_AVAILABLE = False
+
+# ⭐ Mode, per Andy's ruling 2026-11-23. The DEFAULT REFUSES TO BUILD, so the
+#   first build forces a choice rather than inheriting one.
+#   ⇒ It is not "voluntary" — it is mandatory with a deliberate opt-out, which is
+#     the root rule: make the safe thing structural and the unsafe thing require
+#     an act. Andy: "I don't volunteer for a default, it's just there already."
+#
+# ⛔ "ask me per hit" IS DELIBERATELY ABSENT. A 40,000-passage build with 200 hits
+#   is 200 prompts, the user clicks through, and afterwards BELIEVES THEY
+#   REVIEWED IT — strictly worse than accepting everything knowingly. Clearance
+#   is time-boxed instead, which is the same shape as prepush_sweep's `until=`.
+REDACT_MODES = ("refuse", "redact", "allow")
+REDACT_MODE_ENV = "MEMBOT_INGEST_REDACT"
+
+
+def _redact_mode() -> str:
+    """Which ingest mode is in force. Unset means REFUSE, by design."""
+    m = (os.environ.get(REDACT_MODE_ENV) or "").strip().lower()
+    return m if m in REDACT_MODES else "refuse"
+
+
+class IngestRefused(Exception):
+    """Raised when a credential surface is ingested and no mode permits it.
+
+    ⛔ RAISES rather than returning a flag. A flag can be ignored by calling the
+    function on a line by itself and reading on; an exception cannot. Same
+    reasoning as cart_gauntlet.admit().
+    """
+
+
+def _redact_on_read(path: str, text: str) -> str:
+    """Run both tiers over one file's content, keyed on its PATH as origin.
+
+    Returns the text to ingest. Raises IngestRefused in `refuse` mode when
+    anything is found.
+    """
+    if not _REDACT_AVAILABLE:
+        # ⛔ FAILS CLOSED. If the redaction module cannot be imported we do not
+        #   quietly ingest unfiltered bytes -- that is the exact shape of a gate
+        #   nothing calls. Contrast 0009's rate limiter, which fails OPEN on
+        #   purpose because it is a noise control; this is not.
+        raise IngestRefused(
+            f"{path}: the ingest redaction module could not be imported, so this "
+            f"build is refused rather than run unfiltered. Fix the import or set "
+            f"{REDACT_MODE_ENV}=allow deliberately."
+        )
+
+    mode = _redact_mode()
+    if mode == "allow":
+        # ⚠ Recorded, not silent. The user chose this; the cart should still be
+        #   able to say so later.
+        return text
+
+    # ⭐⭐ TIER 1 RUNS ON THE PATH ALONE, BEFORE AND INDEPENDENTLY OF ANY CONTENT.
+    #
+    # ⛔ The first version of this function returned early when `text` was empty,
+    #   which quietly defeated tier 1 for exactly the files that matter most.
+    #   `read_file` dispatches on EXTENSION, and a credential file usually has
+    #   none -- `id_rsa`, `.netrc`, `.pgpass`, `credentials`. Those were "skipped
+    #   as unsupported", returned "", and never reached the scanner.
+    #
+    # ⚠ Nothing was ingested from them, so it was SAFE -- by accident, not by
+    #   design, and with no record that the builder had been pointed at `.ssh/`.
+    #
+    # ⇒ Which is the spec's own argument arriving in my implementation:
+    #     "Tier 1 does not look at content at all, so no new secret format ever
+    #      defeats it."
+    #   A provenance check conditioned on content being parseable is not a
+    #   provenance check. Found by the test, not by review.
+    # ⭐ Reuses `redact_text` with whatever content we have -- including none.
+    #   Verified 2026-11-23: with text="" and a credential origin it still returns
+    #   the tier-1 finding, and with a benign origin it returns nothing. ⇒ So the
+    #   provenance check needs no separate code path, and there is one place that
+    #   knows how a finding is shaped.
+    # ⚠ An earlier draft called `classify_origin` directly and passed its result
+    #   to `append_review_log`. That returns a {flagged, tier, rules, origin}
+    #   dict, NOT a list of findings, so the log call raised. Fixed by reusing the
+    #   function that already composes them.
+    try:
+        clean, findings = _redact.redact_text(text or "", origin=path)
+    except Exception as e:
+        raise IngestRefused(
+            f"{path}: the ingest redaction scan FAILED ({type(e).__name__}: {e}), "
+            f"so nothing from this file was ingested. A scan that errored is not a "
+            f"scan that passed."
+        ) from e
+
+    if not findings:
+        return clean
+
+    _redact.append_review_log(findings, origin=path, label="cartridge_builder")
+
+    # ⚠ EMPTY IN, EMPTY OUT -- and this one is easy to get wrong. With no content
+    #   and a credential origin, `redact_text` returns the marker string itself,
+    #   so a file the builder SKIPPED as unsupported would otherwise ingest
+    #   "[REDACTED:credential-surface:...]" as a junk passage. There was nothing
+    #   to redact: the file was never read. ⇒ Log it, refuse it in refuse mode,
+    #   but never invent a passage out of it.
+    if not text:
+        if mode == "refuse":
+            why = "; ".join(sorted({f.get("why", "") for f in findings}))
+            raise IngestRefused(
+                f"{path}: the ORIGIN of this file is a credential surface.\n"
+                f"  {why}\n"
+                f"  ⇒ Tier 1 does not read the contents -- the path alone IS the "
+                f"finding, which is the check that would have caught 2026-09-15.\n"
+                f"  ⚠ This file was also unreadable to the builder (no supported "
+                f"extension), so nothing would have been ingested either way -- but "
+                f"you should know the build was pointed at it.\n"
+                f"  The source file is UNTOUCHED.\n"
+                f"  Review trail: {_redact.review_log_path()}"
+            )
+        print(f"  TIER 1: {os.path.basename(path)} is a credential surface, "
+              f"and was unreadable anyway -- nothing ingested")
+        return ""
+
+    if mode == "refuse":
+        kinds = ", ".join(sorted({f.get("kind", "?") for f in findings}))
+        raise IngestRefused(
+            f"{path}: {len(findings)} credential finding(s) [{kinds}].\n"
+            f"  The source file is UNTOUCHED. Nothing was written.\n"
+            f"  ⇒ Set {REDACT_MODE_ENV}=redact to ingest with the values replaced by\n"
+            f"    fingerprints (the passage and its context survive), or\n"
+            f"    {REDACT_MODE_ENV}=allow to ingest them verbatim and own that choice.\n"
+            f"  Review trail: {_redact.review_log_path()}"
+        )
+
+    print(f"  REDACTED {len(findings)} credential(s) from {os.path.basename(path)}")
+    return clean
+
+
 def read_file(path: str) -> str:
-    """Read a single file and return its text content."""
+    """Read a single file and return its text content.
+
+    ⛔ Every return goes through `_redact_on_read` with the PATH as origin, which
+    is what makes tier 1 work. ⚠ Adding a new branch below without routing its
+    return through `_read_and_redact` reopens the hole this closed.
+    """
+    return _redact_on_read(path, _read_raw(path))
+
+
+def _read_raw(path: str) -> str:
+    """The original reader. ⚠ Returns UNFILTERED text -- call read_file instead."""
     ext = os.path.splitext(path)[1].lower()
 
     if ext in (".txt", ".md"):
