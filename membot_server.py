@@ -7701,7 +7701,19 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
         hidden_hits = 0
 
         for rank, (i, final_score, kw_boost, hot_boost) in enumerate(boosted[:top_k], 1):
-            if final_score < 0.1:
+            # ⛔⛔ THE THRESHOLD IS CHECKED WITHOUT THE HEAT TERM, and this is not a
+            #   detail. Sorting with heat is RERANKING, which is the point. Letting
+            #   heat clear the VISIBILITY cutoff would mean attention can surface a
+            #   passage that relevance excluded -- so "reranks, never injects" would
+            #   be false in the one case that matters.
+            # ⭐ Not my idea: `tools/memory_server.py:2063` already does exactly this
+            #   and says why -- "use raw cosine (score - heat_bonus) for the
+            #   threshold check so heat doesn't push borderline matches through."
+            #   ⚠ Found 2026-11-23 by reading the spec and the sibling scorer AFTER
+            #   writing this function. The first version checked the boosted score.
+            # ⓘ `kw_boost` deliberately still counts: keyword presence is a
+            #   relevance signal about the QUERY. Attention is not.
+            if (final_score - hot_boost) < 0.1:
                 continue
             if hidden_keys and _subcart_content_key(state["texts"][i]) in hidden_keys:
                 # Hidden for this seat only. Counted and reported below -- a search that

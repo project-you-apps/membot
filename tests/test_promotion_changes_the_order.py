@@ -183,6 +183,22 @@ def main():
     check("   ...and the list comprehension uses a star unpack",
           "for i, *_ in boosted[:top_k]" in seg)
 
+    # ---- 11 - heat must not clear the VISIBILITY threshold ----------------
+    # ⛔⛔ THE ARM THAT MAKES "RERANKS, NEVER INJECTS" TRUE IN THE CASE THAT
+    #   MATTERS. Sorting with heat is reranking and is the point. But the display
+    #   cutoff is a different question: if heat can lift a candidate over it,
+    #   attention surfaces a passage that relevance excluded.
+    # ⭐ `tools/memory_server.py:2063` already solved this and says why -- "use
+    #   raw cosine (score - heat_bonus) for the threshold check so heat doesn't
+    #   push borderline matches through." The first draft of this feature checked
+    #   the boosted score, found by reading the sibling scorer afterwards.
+    check("11 the visibility threshold subtracts the heat term",
+          "if (final_score - hot_boost) < 0.1:" in src)
+    check("   ...and the keyword boost still counts toward it (it IS relevance)",
+          "hot_boost) < 0.1" in src and "kw_boost" not in
+          src[src.index("if (final_score - hot_boost)"):
+              src.index("if (final_score - hot_boost)") + 40])
+
     # ⚠ HONEST GAP, named so nobody reads 15/15 as end-to-end coverage:
     #   promotion is wired into ONE of the four search implementations in this
     #   codebase (MEMORY.md's code inventory counts four). `memory_search` has
