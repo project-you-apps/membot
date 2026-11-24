@@ -140,23 +140,22 @@ except Exception:  # pragma: no cover
 #   is 200 prompts, the user clicks through, and afterwards BELIEVES THEY
 #   REVIEWED IT — strictly worse than accepting everything knowingly. Clearance
 #   is time-boxed instead, which is the same shape as prepush_sweep's `until=`.
-REDACT_MODES = ("refuse", "redact", "allow")
-REDACT_MODE_ENV = "MEMBOT_INGEST_REDACT"
-
-
-def _redact_mode() -> str:
-    """Which ingest mode is in force. Unset means REFUSE, by design."""
-    m = (os.environ.get(REDACT_MODE_ENV) or "").strip().lower()
-    return m if m in REDACT_MODES else "refuse"
-
-
-class IngestRefused(Exception):
-    """Raised when a credential surface is ingested and no mode permits it.
-
-    ⛔ RAISES rather than returning a flag. A flag can be ignored by calling the
-    function on a line by itself and reading on; an exception cannot. Same
-    reasoning as cart_gauntlet.admit().
-    """
+# ⭐⭐ THE POLICY LIVES IN `ingest_mode`, NOT HERE -- moved 2026-11-23, the same
+#   day the session-transcript door was wired. Two doors meant two copies of the
+#   mode names, the env var, the exception type and the remedy text, and two
+#   copies of a POLICY drift worse than two copies of a number: both doors still
+#   refuse, they just refuse differently, and a user who sets the variable one
+#   door documents gets no protection from the other.
+# ⇒ Re-exported under the names this module has always used, so every existing
+#   caller and `tests/test_builder_redacts_at_ingest.py` keep working unchanged.
+from ingest_mode import (  # noqa: E402
+    DEFAULT_MODE,
+    IngestRefused,
+    REDACT_MODE_ENV,
+    REDACT_MODES,
+    how_to_proceed as _how_to_proceed,
+    mode as _redact_mode,
+)
 
 
 def _redact_on_read(path: str, text: str) -> str:
@@ -230,16 +229,20 @@ def _redact_on_read(path: str, text: str) -> str:
     if not text:
         if mode == "refuse":
             why = "; ".join(sorted({f.get("why", "") for f in findings}))
+            # ⛔ ASCII ONLY IN A REFUSAL MESSAGE. An exception message is console
+            #   output, and the Windows console is cp1252: a marker glyph here
+            #   either prints as `⇒` or kills the process while it is trying
+            #   to explain itself. The glyphs stay in the comments, which nothing
+            #   prints.
             raise IngestRefused(
                 f"{path}: the ORIGIN of this file is a credential surface.\n"
                 f"  {why}\n"
-                f"  ⇒ Tier 1 does not read the contents -- the path alone IS the "
+                f"  => Tier 1 does not read the contents -- the path alone IS the "
                 f"finding, which is the check that would have caught 2026-09-15.\n"
-                f"  ⚠ This file was also unreadable to the builder (no supported "
-                f"extension), so nothing would have been ingested either way -- but "
-                f"you should know the build was pointed at it.\n"
-                f"  The source file is UNTOUCHED.\n"
-                f"  Review trail: {_redact.review_log_path()}"
+                f"  NOTE: this file was also unreadable to the builder (no "
+                f"supported extension), so nothing would have been ingested "
+                f"either way -- but you should know the build was pointed at it.\n"
+                + _how_to_proceed(str(_redact.review_log_path()))
             )
         print(f"  TIER 1: {os.path.basename(path)} is a credential surface, "
               f"and was unreadable anyway -- nothing ingested")
@@ -247,13 +250,13 @@ def _redact_on_read(path: str, text: str) -> str:
 
     if mode == "refuse":
         kinds = ", ".join(sorted({f.get("kind", "?") for f in findings}))
+        # ⭐ The remedy text comes from `ingest_mode.how_to_proceed`, not from a
+        #   copy here. Two doors telling a user to do two different things is
+        #   worse than two doors behaving differently -- they follow one and
+        #   conclude the other is broken.
         raise IngestRefused(
             f"{path}: {len(findings)} credential finding(s) [{kinds}].\n"
-            f"  The source file is UNTOUCHED. Nothing was written.\n"
-            f"  ⇒ Set {REDACT_MODE_ENV}=redact to ingest with the values replaced by\n"
-            f"    fingerprints (the passage and its context survive), or\n"
-            f"    {REDACT_MODE_ENV}=allow to ingest them verbatim and own that choice.\n"
-            f"  Review trail: {_redact.review_log_path()}"
+            + _how_to_proceed(str(_redact.review_log_path()))
         )
 
     print(f"  REDACTED {len(findings)} credential(s) from {os.path.basename(path)}")

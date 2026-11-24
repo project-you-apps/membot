@@ -79,8 +79,13 @@ def read_bytes(p):
 
 def main():
     d = tempfile.mkdtemp(prefix="builder-redact-")
+    # ⛔ THE VARIABLE IS `MEMBOT_REDACTION_LOG` -- corrected 2026-11-23. This had
+    #   been MEMBOT_REDACT_REVIEW_LOG, which redact.py does not read, so every
+    #   test run appended to the REPO's real review log and arm 10 asserted on a
+    #   file that existed either way. ⇒ Found by a mutation check on the session
+    #   builder's copy of this arm: it passed with the door neutered.
     log = os.path.join(d, "review.jsonl")
-    os.environ["MEMBOT_REDACT_REVIEW_LOG"] = log
+    os.environ["MEMBOT_REDACTION_LOG"] = log
     try:
         print("\nCART BUILDER INGEST REDACTION")
         print("=============================\n")
@@ -154,9 +159,15 @@ def main():
         # ---- 10 · the review trail -------------------------------------------
         # ⚠ Ingest redaction is destructive and unreviewable by nature, so a
         #   redaction nobody can audit is the part a reviewer asks about.
-        wrote_log = os.path.exists(redact.review_log_path()) or os.path.exists(log)
-        check("10 a review-log line was written for the findings", wrote_log,
-              redact.review_log_path())
+        # ⛔ ASSERTS GROWTH, NOT EXISTENCE -- see the note on `log` above.
+        lines = []
+        if os.path.exists(log):
+            with open(log, "r", encoding="utf-8") as fh:
+                lines = [ln for ln in fh if ln.strip()]
+        check("10 review-log lines were written BY THIS RUN", len(lines) > 0,
+              f"{len(lines)} line(s)")
+        check("   ...and never the value itself, only a fingerprint",
+              bool(lines) and all(SECRET not in ln for ln in lines))
     finally:
         mode(None)
         os.environ.pop("MEMBOT_REDACT_REVIEW_LOG", None)
