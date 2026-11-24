@@ -110,8 +110,35 @@ def agent_cart_name(agent_id: str) -> str:
     return f"{AGENT_CART_PREFIX}{_sanitize(agent_id)}{CART_SUFFIX}"
 
 
-def agent_cart_path(directory: str, agent_id: str) -> str:
-    return os.path.join(directory, agent_cart_name(agent_id))
+def agent_cart_path(root: str, agent_id: str, isolate: bool = True) -> str:
+    """Where this agent's cart lives.
+
+    ⛔⛔ `isolate=True` GIVES EACH AGENT ITS OWN DIRECTORY, AND THAT IS THE WHOLE
+    POINT. Measured 2026-11-24: `OverlayStore.path_for()` is
+
+        return self.dir / f"{safe}.overlay.json"
+
+    -- keyed by SEAT and DIRECTORY, never by cart. `parent_cart` is stored INSIDE
+    the overlay JSON but is not part of the filename, and `new_overlay` only
+    fires when the file is absent.
+
+    ⇒ So five agent carts in ONE folder share ONE `overlays/` directory, seat
+      `scout` gets ONE `scout.overlay.json` spanning every cart in it, and that
+      file keeps the FIRST cart's `parent_cart` label while accumulating entries
+      from all of them. ⚠ Not a clean collision -- a silently false record of
+      which cart the attention belongs to.
+
+    ⭐⭐ DIRECTORY LAYOUT IS THE ISOLATION PRIMITIVE TODAY. Not a permission, not
+      a setting -- a folder. So the safe layout is the default and the flat one
+      requires an argument.
+
+    ⚠ This separates HOT STACKS. It does not separate ACCESS -- see the module
+      header. Any process that can read the parent directory can read every
+      agent's cart underneath it.
+    """
+    if isolate:
+        return os.path.join(root, _sanitize(agent_id), agent_cart_name(agent_id))
+    return os.path.join(root, agent_cart_name(agent_id))
 
 
 def is_agent_cart(path_or_name: str) -> bool:
@@ -132,7 +159,21 @@ def agent_id_of(path_or_name: str):
     return base[len(AGENT_CART_PREFIX):-len(CART_SUFFIX)] or None
 
 
-def ensure_agent_cart(directory: str, agent_id: str, embed, overwrite: bool = False):
+def shared_cart_path(root: str, name: str = "shared") -> str:
+    """A working cart several agents share, in its own directory.
+
+    ⭐ THIS CASE ALREADY WORKS CORRECTLY, and it is worth saying so: one cart in
+    one directory gives one `overlays/` holding one file per seat. Five agents
+    on a shared cart get five overlays and five distinct Hot Stacks over the
+    same passages -- which is exactly the design. The comingling problem is
+    several CARTS in one directory, never several SEATS on one cart.
+    """
+    safe = _sanitize(name)
+    return os.path.join(root, f"_shared_{safe}", f"{safe}{CART_SUFFIX}")
+
+
+def ensure_agent_cart(root: str, agent_id: str, embed, overwrite: bool = False,
+                      isolate: bool = True):
     """Return the path to this agent's cart, creating it with a seed if absent.
 
     `embed(texts) -> np.ndarray` of shape (len(texts), dim). ⭐ Injected rather
@@ -149,8 +190,9 @@ def ensure_agent_cart(directory: str, agent_id: str, embed, overwrite: bool = Fa
     """
     import numpy as np
 
+    path = agent_cart_path(root, agent_id, isolate=isolate)
+    directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
-    path = agent_cart_path(directory, agent_id)
 
     if os.path.exists(path) and not overwrite:
         return path, False

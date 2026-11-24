@@ -135,10 +135,42 @@ def main():
         check("6  the embedder is INJECTED, not imported by the module",
               calls["n"] == 1, f"called {calls['n']}x")
 
+        # ---- 6b - THE COMINGLING GUARD -------------------------------------
+        # ⛔⛔ OverlayStore.path_for() keys on SEAT + DIRECTORY, never on cart.
+        #   `parent_cart` is written INSIDE the overlay JSON but not into the
+        #   filename, and `new_overlay` only fires when the file is absent. So
+        #   N carts in ONE folder share ONE overlays/ dir, and seat `scout` gets
+        #   one scout.overlay.json spanning all of them -- keeping the FIRST
+        #   cart's parent_cart label while accumulating everyone's entries.
+        # ⇒ Directory layout IS the isolation primitive, so the safe layout must
+        #   be the DEFAULT and the flat one must cost an argument.
+        p_scout = ac.agent_cart_path(d, "scout")
+        p_ranger = ac.agent_cart_path(d, "ranger")
+        check("6b each agent cart gets its OWN directory by default",
+              os.path.dirname(p_scout) != os.path.dirname(p_ranger),
+              f"{os.path.basename(os.path.dirname(p_scout))} vs "
+              f"{os.path.basename(os.path.dirname(p_ranger))}")
+        check("   ...so their overlays/ cannot be the same directory",
+              ov_view.overlay_dir_for(p_scout) != ov_view.overlay_dir_for(p_ranger))
+        check("   ...and isolate=False still offers the flat layout, explicitly",
+              os.path.dirname(ac.agent_cart_path(d, "scout", isolate=False))
+              == os.path.dirname(ac.agent_cart_path(d, "ranger", isolate=False)))
+        # ⭐ CONTROL: several SEATS on ONE cart was never the problem and must
+        #   keep working -- that is the shared-working-cart case.
+        sh = ac.shared_cart_path(d, "team")
+        check("   CONTROL: a shared cart lives in its own dir (N seats, 1 cart)",
+              os.path.dirname(sh) not in
+              (os.path.dirname(p_scout), os.path.dirname(p_ranger)),
+              os.path.basename(os.path.dirname(sh)))
+
         # ---- 7-8 - the view ------------------------------------------------
         from overlay_store import OverlayStore
         from subcart import content_key
-        store = OverlayStore(os.path.join(d, "overlays"),
+        # ⭐ Ask the viewer where overlays belong rather than hardcoding a
+        #   layout. An earlier draft wrote them to `<root>/overlays` and broke
+        #   the moment each agent got its own directory -- which is the test
+        #   fixture encoding an assumption the code had just stopped making.
+        store = OverlayStore(ov_view.overlay_dir_for(path),
                              parent_cart=os.path.basename(path))
         store.touch_many("scout-seat", [content_key(seed)])
         store.touch("scout-seat", content_key(seed))
