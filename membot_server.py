@@ -1055,6 +1055,118 @@ def _overlay_record_hits(state: dict, session_id: str, texts) -> None:
         store.stats["last_error"] = f"touch: {e}"
 
 
+# ============================================================================
+# ⭐⭐ PROMOTION — the Hot Stack finally affects a result. Wired 2026-11-23.
+# ============================================================================
+# ⛔⛔ WHAT WAS WRONG. Measured 2026-11-23: the Hot Stack was WRITE-ONLY.
+# `_overlay_record_hits` is called from exactly one place -- inside
+# `memory_search` -- and `memory_search` never read the overlay back. Every other
+# consumer (`seat_hot_stack`, `firm_hot_stack`, `seat_hide`) is a REPORTING
+# surface. ⇒ So a seat's attention was recorded faithfully and changed nothing,
+# which is why Andy's question "how will anyone notice the Hot Stack working?"
+# had the answer "they won't". `MEMORY.md` already said it: *Promotion is
+# UNBUILT*.
+#
+# ⭐ `overlay.links_for()` was built for exactly this call and had no caller:
+#   "Link-shaped rows for `keys`, in the order given. Untouched keys score as
+#    cold, not missing."
+#
+# ⭐⭐⭐ WHY THIS READS AN ORDERING INSTEAD OF COMPUTING A SCORE.
+#   The obvious implementation is a decay formula right here. ⛔ That would be a
+#   SECOND decay model, which is the one thing `overlay.py` says it exists to
+#   avoid: "...rather than maintaining two decay models that must agree -- the
+#   same setup that made two copies of" the drift we keep paying for.
+#   ⇒ So promotion consumes the hot stack's OWN ordering, the same
+#     `(access_count, accessed_at)` sort `seat_hot_stack` renders. It adds no
+#     formula of its own.
+#   ⭐ Which makes this compose with the NEXT fix rather than fight it: when
+#     `compute_hot_score` is injected (it lives in session-memory and
+#     `seat_hot_stack.py` already takes it by injection), the ordering gets a
+#     real decay term and promotion improves for free, with no change here.
+#
+# ⛔ SAFETY PROPERTY, and it is the one a reviewer should check first:
+#   THIS RERANKS CANDIDATES; IT NEVER INJECTS THEM. A passage must already be in
+#   the semantic candidate set to be promoted, so a hot-but-irrelevant passage
+#   cannot appear in a search it did not already match. The cap below is the
+#   second line of defence, not the first.
+#
+# ⚠ April 2026 is the reason for the cap. `#18510`: the scorer was dominated by
+#   old passages with large lifetime hit counts, because frequency entered the
+#   formula twice and never decayed. ⇒ An uncapped attention term reports what
+#   has been FOUNDATIONAL, not what is TOP-OF-MIND.
+# ============================================================================
+
+# Below the keyword cap of 0.12, deliberately: relevance signals must stay able
+# to outrank attention. Promotion breaks ties and nudges; it does not decide.
+HOT_PROMOTION_CAP = 0.08
+HOT_PROMOTION_DEPTH = 32          # how far down the seat's warm list earns anything
+HOT_PROMOTION_ENV = "MEMBOT_HOT_PROMOTION"
+
+
+def _hot_promotion_enabled() -> bool:
+    """ON by default. ⛔ The off switch exists for the A/B, not as the default.
+
+    A knob at its do-nothing default is the shape of a feature that does not
+    operate -- which is exactly the state this function was written to end. So
+    `off` must be typed on purpose, and the only good reason to type it is to
+    show the delta: the same query with promotion on and off. ⭐ If the order
+    does not change, promotion is doing nothing, and that is information rather
+    than a failed demo.
+    """
+    return (os.environ.get(HOT_PROMOTION_ENV) or "").strip().lower() not in (
+        "0", "off", "false", "no")
+
+
+def _hot_ranks(state: dict, session_id: str) -> dict:
+    """{content_key: 0-based position} for this seat's warmest passages.
+
+    Best-effort by design, like `_overlay_record_hits`: attention is additive to
+    a product that worked without it, so a failure here degrades to "no
+    promotion this query" and never to a failed search.
+    """
+    if not _hot_promotion_enabled():
+        return {}
+    store = _overlay_store_for(state)
+    if store is None:
+        return {}
+    try:
+        overlay = store.get_overlay(session_id)
+        entries = (overlay or {}).get("entries") or {}
+        if not entries:
+            return {}
+        # ⭐ THE SAME SORT `seat_hot_stack` USES, not a new one. If that ordering
+        #   changes -- and it should, once a decay-aware scorer is injected --
+        #   promotion changes with it and this code does not.
+        warm = sorted(
+            ((k, e) for k, e in entries.items() if e.get(_ov._N, 0) > 0),
+            key=lambda kv: (kv[1].get(_ov._N, 0), kv[1].get(_ov._T, 0.0)),
+            reverse=True,
+        )[:HOT_PROMOTION_DEPTH]
+        return {k: pos for pos, (k, _e) in enumerate(warm)}
+    except Exception as e:                             # noqa: BLE001
+        store.stats["last_error"] = f"promotion: {e}"
+        return {}
+
+
+def _hot_ranks_pos(hot_ranks: dict, text: str) -> str:
+    """1-based warm position, for the `verbose` explanation. '?' if not warm."""
+    pos = (hot_ranks or {}).get(_subcart_content_key(text))
+    return "?" if pos is None else str(pos + 1)
+
+
+def _hot_boost(hot_ranks: dict, text: str) -> float:
+    """The promotion term for one candidate. 0.0 when the seat has never seen it."""
+    if not hot_ranks:
+        return 0.0
+    pos = hot_ranks.get(_subcart_content_key(text))
+    if pos is None:
+        return 0.0
+    # Linear in position so the warmest earns the full cap and the 32nd earns
+    # almost nothing. ⓘ Linear, not exponential, because the ORDERING already
+    # carries the shape -- adding a curve here would be the second model again.
+    return HOT_PROMOTION_CAP * (1.0 - pos / float(HOT_PROMOTION_DEPTH))
+
+
 def _write_blocked(state: dict) -> str | None:
     """Why this mount may not be written to, or None if it may.
 
@@ -7537,6 +7649,9 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
         candidate_k = min(max(top_k * 4, 20), len(scores))
         candidate_idx = np.argsort(scores)[-candidate_k:][::-1]
 
+        # ⭐ One overlay read per query, not one per candidate. See `_hot_ranks`.
+        hot_ranks = _hot_ranks(state, session_id)
+
         boosted = []
         for i in candidate_idx:
             base_score = float(scores[i])
@@ -7545,7 +7660,11 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
             text_lower = state["texts"][i].lower()
             hits = sum(1 for kw in keywords if kw in text_lower)
             boost = min(hits * 0.03, 0.12)  # up to 0.12 boost (4+ keyword hits)
-            boosted.append((i, base_score + boost, boost))
+            # ⛔ RERANK, NEVER INJECT: `i` is already in the semantic candidate
+            #   set, so attention can reorder what matched and cannot add what
+            #   did not.
+            hot = _hot_boost(hot_ranks, state["texts"][i])
+            boosted.append((i, base_score + boost + hot, boost, hot))
 
         boosted.sort(key=lambda x: x[1], reverse=True)
 
@@ -7554,7 +7673,13 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
         # 5. Format results (include passage index + nav hints if hippocampus present)
         # For split carts, fetch full passages from SQLite for display.
         # int() cast is load-bearing: sqlite3 binds numpy.int64 silently as no-match.
-        top_indices = [int(i) for i, _, _ in boosted[:top_k]]
+        # ⛔ `*_` not `_, _`. Adding the promotion term widened these tuples from
+        #   3 to 4, and a fixed-arity unpack here raised ValueError on every
+        #   split-cart search -- while `import membot_server` still succeeded and
+        #   `ast.parse` still passed. ⇒ A clean import says nothing about a
+        #   runtime unpack. Found by grepping every use of `boosted`, not by the
+        #   unit test, which only exercised the helper.
+        top_indices = [int(i) for i, *_ in boosted[:top_k]]
         full_texts = {}
         if state.get("is_split_cart") and state.get("sqlite_conn"):
             full_texts = _sqlite_fetch_passages(state["sqlite_conn"], top_indices)
@@ -7575,7 +7700,7 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
                     log.warning("hidden lookup failed for %s: %s", session_id, e)
         hidden_hits = 0
 
-        for rank, (i, final_score, kw_boost) in enumerate(boosted[:top_k], 1):
+        for rank, (i, final_score, kw_boost, hot_boost) in enumerate(boosted[:top_k], 1):
             if final_score < 0.1:
                 continue
             if hidden_keys and _subcart_content_key(state["texts"][i]) in hidden_keys:
@@ -7610,7 +7735,22 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
                 cos_s = f"{float(emb_scores[i]):.3f}"
                 ham_s = f"{float(ham_scores[i]):.3f}" if ham_scores is not None and i < len(ham_scores) else "—"
                 kw_s = f"+{kw_boost:.3f}" if kw_boost > 0 else "—"
-                results.append(f"#{rank} (idx:{i}) [{final_score:.3f}] cos={cos_s} ham={ham_s} kw={kw_s}{nav}\n{text}")
+                # ⭐⭐ THE FOURTH SIGNAL. A dashboard is a second place to look;
+                #   this is in the answer the reader already asked for. `hot=`
+                #   names the position in the seat's own warm list, so the line
+                #   says WHY -- "this ranked here partly because you have been
+                #   working on it" -- rather than just reporting a number.
+                # ⛔ `state["texts"][i]`, NOT the local `text`. By this point
+                #   `text` is the ~500-char display preview, and hashing the
+                #   TRUNCATED form yields a content key that matches nothing --
+                #   silently, forever, with every lookup resolving to "?". That
+                #   is the exact trap `_overlay_record_hits` documents, and the
+                #   first draft of this line walked into it.
+                hot_s = (f"+{hot_boost:.3f}"
+                         f"(warm#{_hot_ranks_pos(hot_ranks, state['texts'][i])})"
+                         if hot_boost > 0 else "—")
+                results.append(f"#{rank} (idx:{i}) [{final_score:.3f}] cos={cos_s} "
+                               f"ham={ham_s} kw={kw_s} hot={hot_s}{nav}\n{text}")
             else:
                 results.append(f"#{rank} (idx:{i}) [{final_score:.3f}]{nav} {text}")
 
