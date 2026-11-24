@@ -343,9 +343,20 @@ print("\n== 8 · a clean passage comes back byte-identical ==")
 # and 'disk-usage-monitor' both contain the literal 'sk-', which is why the bare sk-
 # rule takes an alphanumeric tail and a 32-character floor.
 
+# ⛔⛔ THE SECOND LINE IS THE 2026-11-23 NEAR-MISS, KEPT AS A CONTROL.
+#   A `pplx-` rule for Perplexity was about to be added from memory. Perplexity's
+#   docs show `pplx-` is a MODEL-NAME prefix, so that rule would have fired on every
+#   mention of a Perplexity model in a transcript while never matching a key.
+#   ⇒ A wrong prefix is not a false positive, it is a rule that fires only on prose.
+#   The other adversarial strings cover the three-character prefixes added the same
+#   day: `hf_` and `r8_` are safe ONLY because their charset excludes the underscore,
+#   so `hf_hub_download` yields a body of "hub" and dies at the length floor.
 CLEAN = ("We rotated the Supabase key and deploys started working again. "
          "Task-oriented notes on disk-usage-monitor-v2 live in config/environment.py, "
-         "and the base64 sample AAAABBBBCCCC is not a credential.\n")
+         "and the base64 sample AAAABBBBCCCC is not a credential.\n"
+         "We benchmarked pplx-embed-v2-context-0.6b and pplx-decider-latest, called "
+         "hf_hub_download from the hf_transfer path, set r8_cache=1, read the lsv2_ "
+         "docs, and left sk-or-v1-notes in the margin.\n")
 out, found = redact.redact_text(CLEAN)
 check("a clean passage is returned byte-identical", out == CLEAN, repr(out))
 check("...and reports no findings", found == [], str(found))
@@ -468,6 +479,50 @@ check("summarize counts occurrences and DISTINCT values separately",
 uncovered = [v[:12] for v in ALL_FAKE if v in redact.redact_text("x " + v + " y")[0]]
 check("every fake credential in this file is caught by some rule",
       uncovered == [], f"uncovered prefixes: {uncovered}")
+
+# ---------------------------------------------------------------------------
+print("\n== 13 · the LLM / AI provider rules added 2026-11-23 ==")
+# ---------------------------------------------------------------------------
+# ⛔ Only formats a VENDOR documents are here. Twelve providers were checked and
+# seven publish no shape at all, which is why this section is four rules and not
+# twelve. The undocumented seven are covered by tier 1 (provenance), not by shape.
+#
+# ⚠ These values are fabricated and non-functional.
+
+OPENROUTER = "sk-or-v1-" + ("a1b2c3d4" * 8)          # 64 lowercase hex, as documented
+HUGGINGFACE = "hf_" + "QwErTyUiOpAsDfGhJkLzXcVbNm1234"
+REPLICATE = "r8_" + "Hw3kPq9zLm2vXc7bNt4yRd8sGj1aFe6u"
+LANGSMITH = "lsv2_tr_" + "9f3c2e81d47b05a6c9e13f8027ab4d56"
+
+check("OpenRouter: sk-or-v1- plus 64 lowercase hex is detected",
+      kinds_in(OPENROUTER) == ["openrouter-api-key"], str(kinds_in(OPENROUTER)))
+check("Hugging Face: hf_ token is detected",
+      kinds_in(HUGGINGFACE) == ["huggingface-token"], str(kinds_in(HUGGINGFACE)))
+check("Replicate: r8_ token is detected",
+      kinds_in(REPLICATE) == ["replicate-api-token"], str(kinds_in(REPLICATE)))
+check("LangSmith: lsv2_tr_ tracing key is detected",
+      kinds_in(LANGSMITH) == ["langsmith-tracing-key"], str(kinds_in(LANGSMITH)))
+
+# ⭐ The exact-boundary check is the whole strength of the OpenRouter rule: it has
+#   no checksum, so "stops at 64" is the only discriminator. A 65-hex run is some
+#   other identifier that merely starts with the prefix.
+check("...and a 65-hex run is REJECTED, not reported as a key",
+      kinds_in(OPENROUTER + "f") == [], str(kinds_in(OPENROUTER + "f")))
+
+# ⛔ The near-miss, asserted rather than remembered.
+check("CONTROL: pplx- model names are NOT flagged (they are not key prefixes)",
+      kinds_in("pplx-embed-v2-context-0.6b pplx-decider-latest") == [])
+check("CONTROL: hf_hub_download and hf_transfer are NOT flagged",
+      kinds_in("call hf_hub_download from hf_transfer") == [])
+
+# ⚠ And every one of these must survive the round trip through the real door, not
+#   just the scanner -- same reasoning as the session-builder behaviour test.
+for _name, _val in (("OpenRouter", OPENROUTER), ("HuggingFace", HUGGINGFACE),
+                    ("Replicate", REPLICATE), ("LangSmith", LANGSMITH)):
+    _out, _f = redact.redact_text(f"the key is {_val} and it works")
+    check(f"...{_name} is replaced by a marker and the context survives",
+          _val not in _out and "[REDACTED:" in _out and _out.endswith("and it works"),
+          _out)
 
 # ---------------------------------------------------------------------------
 print("\n" + "=" * 68)

@@ -104,6 +104,7 @@ _UPPER_DIGITS = frozenset((string.ascii_uppercase + string.digits).encode("ascii
 _B64URL = _ALNUM | frozenset(b"-_")
 _B64URL_DOT = _B64URL | frozenset(b".")
 _B64STD = _ALNUM | frozenset(b"+/=")
+_LOWER_HEX = frozenset((string.digits + "abcdef").encode("ascii"))
 
 # GitHub's token checksum is a CRC32 of the random part, base62-encoded to 6 chars
 # (announced with the ghp_/gho_/... formats in 2021).
@@ -321,9 +322,9 @@ def _verify_github(data, start, end, prefix, body):
 
 
 def _verify_exact_boundary(data, start, end, prefix, body):
-    """Formats of fixed length (AWS key ids, Google API keys) have no checksum, but
-    they do have an exact length. Requiring that the run STOPS there is a real check:
-    it rejects a longer identifier that merely begins with the prefix."""
+    """Formats of fixed length (AWS key ids, Google API keys, OpenRouter keys) have no
+    checksum, but they do have an exact length. Requiring that the run STOPS there is a
+    real check: it rejects a longer identifier that merely begins with the prefix."""
     nxt = data[end] if end < len(data) else None
     if nxt is not None and nxt in _ALNUM:
         # The run is longer than the format allows, so this is some other identifier
@@ -396,6 +397,84 @@ _PREFIX_RULES = (
      _ALNUM_DASH_US, 20, 120, _verify_none),
     ("stripe-secret-key", (b"sk_live_", b"rk_live_"), _ALNUM, 20, 60, _verify_none),
     ("jwt", (b"eyJ",), _B64URL_DOT, 20, 8192, _verify_jwt),
+
+    # ========================================================================
+    # LLM / AI PROVIDERS -- added 2026-11-23, and the short list is the finding
+    # ========================================================================
+    # ⛔⛔ TWELVE PROVIDERS CHECKED AGAINST THEIR OWN DOCS. ONE states a format.
+    #
+    # The intent was "add all the major LLM API key shapes". GitHub's
+    # supported-secret-scanning-patterns page turned out to be a ROSTER, not a
+    # pattern list -- it names `anthropic_api_key`, `groq_api_key`,
+    # `hf_user_access_token` and several hundred more, with no prefix column and
+    # no prefix anywhere in the page. ⇒ Useful for knowing WHO to cover; useless
+    # for knowing HOW.
+    #
+    # So each vendor's own docs were read. The result:
+    #
+    #   DOCUMENTED AS A RULE, with length and charset:
+    #     OpenRouter   `sk-or-v1-` + 64 lowercase hex, "73 characters in total"
+    #     LangSmith    `lsv2_tr_`, stated for TRACING keys only
+    #   PREFIX APPEARS ONLY IN A VENDOR *EXAMPLE*, never stated as the format:
+    #     Hugging Face `hf_...` in a Python snippet
+    #     Replicate    `r8_Hw***...` in a masked curl example
+    #     Google       `AIzaSy...` in a Cloud example (see the note below)
+    #   NOT DOCUMENTED ANYWHERE THE VENDOR PUBLISHES:
+    #     Groq · xAI · Perplexity · DeepSeek · Mistral · Cohere · Pinecone
+    #
+    # ⛔⛔ AND THE NEAR-MISS IS THE REASON THIS WAS VERIFIED INSTEAD OF RECALLED.
+    #   A `pplx-` rule for Perplexity was on the list to add, from memory. The
+    #   docs show `pplx-` is a MODEL-NAME prefix -- `pplx-embed-v2-context-0.6b`,
+    #   `pplx-decider-latest`. ⇒ That rule would have fired on every mention of a
+    #   Perplexity model in a transcript, and it would have counted as
+    #   "coverage" on paper. A wrong prefix is not a false positive, it is a rule
+    #   that never fires on a key and always fires on prose.
+    #   ⭐ The clean-passage control in test_redact.py now contains that exact
+    #     model name, so the near-miss is a test rather than an anecdote.
+    #
+    # ⚠ GEMINI IS NOT DOCUMENTED AS `AIza`. The `google-api-key` rule above
+    #   matches Google Cloud's own documented example byte for byte (`AIza` + 35,
+    #   exact boundary -- verified 2026-11-23), and a Gemini key that happens to
+    #   be AIza-shaped is caught incidentally. ⛔ But no Google page says a Gemini
+    #   key IS that format, so no separate rule is added on an inference.
+    #
+    # ⭐⭐ WHAT COVERS THE SEVEN UNDOCUMENTED ONES: TIER 1. A `.env` holding
+    #   `MISTRAL_API_KEY=...` is caught by its PATH, whatever the key looks like.
+    #   ⇒ Which is the spec's own claim arriving as a measurement: "tier 1 is the
+    #     only layer whose accuracy does not erode." Seven of twelve vendors
+    #     decline to publish a shape, so for those, provenance is not the backup
+    #     plan -- it is the plan.
+    #
+    # ⏱ PROPOSED, NOT BUILT: an assignment rule. Every one of the seven
+    #   documents its ENVIRONMENT VARIABLE NAME even when it will not document
+    #   the key -- GROQ_API_KEY, XAI_API_KEY, DEEPSEEK_API_KEY, MISTRAL_API_KEY.
+    #   `NAME=<non-placeholder>` is a shape, not a classifier, and our corpus is
+    #   full of `export …_API_KEY=` lines. That needs a new rule KIND in
+    #   scan_bytes rather than another prefix, so it is a decision, not a patch.
+
+    # Fully documented: 64 lowercase hex, 73 chars total. SUSPECTED rather than
+    # DETECTED because there is no checksum -- exact length and a hex-only run is
+    # a real check but not a structural one, and we have two words for a reason.
+    # ⓘ Closes a real gap rather than relabelling one: the bare `sk-` rule takes
+    #   an ALPHANUMERIC tail, so it stops at the dash in `sk-or-…` after two
+    #   characters and never reached its 32-char floor. OpenRouter keys were not
+    #   detected at all.
+    ("openrouter-api-key", (b"sk-or-v1-",), _LOWER_HEX, 64, 64,
+     _verify_exact_boundary),
+
+    # ⚠ EXAMPLE-SOURCED, not rule-sourced, and the charset is what makes a
+    #   3-character prefix safe: `_ALNUM` excludes the underscore, so
+    #   `hf_hub_download` yields a body of "hub" and is rejected by the floor.
+    #   A base64url blob containing `hf_` followed by 30+ alnum bytes would be a
+    #   false positive; it would be SUSPECTED, logged, and is what the review log
+    #   exists for.
+    ("huggingface-token", (b"hf_",), _ALNUM, 30, 80, _verify_none),
+    ("replicate-api-token", (b"r8_",), _ALNUM, 30, 80, _verify_none),
+
+    # Documented for TRACING keys only. ⛔ `lsv2_pt_` (personal access) and
+    # `lsv2_sk_` (service) are real in the wild and NOT documented, so they are a
+    # named gap rather than a guessed rule.
+    ("langsmith-tracing-key", (b"lsv2_tr_",), _ALNUM, 24, 80, _verify_none),
 )
 
 _PEM_BEGIN = b"-----BEGIN "
