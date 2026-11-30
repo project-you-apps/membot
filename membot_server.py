@@ -78,9 +78,16 @@ logging.basicConfig(
 )
 log = logging.getLogger("membot")
 
+# Where this server WRITES: its log, saved cartridges, mempacks, sync files. Unset, that is beside the code,
+# as it always was. Set MEMBOT_DATA_DIR when the code is a read-only copy (for example one deployed for an
+# account that does not own it): the code directory is then only read, and cartridges that ship with it are
+# still found there.
+DATA_DIR = os.environ.get("MEMBOT_DATA_DIR", "").strip() or os.path.dirname(os.path.abspath(__file__))
+os.makedirs(DATA_DIR, exist_ok=True)
+
 # Also log to file for post-mortem debugging
 _file_handler = logging.FileHandler(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "membot.log"),
+    os.path.join(DATA_DIR, "membot.log"),
     mode="w",
     encoding="utf-8",
 )
@@ -89,10 +96,21 @@ log.addHandler(_file_handler)
 
 # --- Config ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# ⚠ ADAPTATION, not a disagreement: `CARTRIDGE_DIRS` lives in `cart_io.py` here, because the
+#   read path was split out of this module on 2026-08-01 so that `multi_cart.mount()` would
+#   stop dragging `fastmcp` into it. The fleet's copy still defines the list in this file.
+#   ⇒ The DATA_DIR-aware list, including *"shipped with a read-only code copy; read, never
+#     written"*, is in `cart_io.py`. Expect that hunk to conflict every time these two lines
+#     of development meet, and resolve it the same way: semantics from the fleet, location
+#     ours.
+# ⓘ We deliberately do NOT carry their `shared-context/fleet-memory` entry. Adding a path to
+#   this list WIDENS the trust boundary -- `is_trusted_directory` gates loading against
+#   exactly it -- and that directory is a fleet deployment convention that does not exist on
+#   our machines.
 # Mempack storage: per-user writable carts at cartridges/users/<owner_id>/<name>.cart.npz.
 # Walked recursively by find_mempacks() (separate from find_cartridges which only does
 # top-level CARTRIDGE_DIRS). Mempack storage.
-MEMPACK_BASE_DIR = os.path.join(BASE_DIR, "cartridges", "users")
+MEMPACK_BASE_DIR = os.path.join(DATA_DIR, "cartridges", "users")
 # UUID format pattern for owner_id directory names (defense in depth — Supabase UUIDs).
 _UUID_RE = re.compile(r"^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$")
 HAMMING_BLEND = 0.3           # 70% cosine + 30% sign_zero Hamming (replaces physics L2)
@@ -3542,10 +3560,13 @@ async def rest_sync(request: Request) -> JSONResponse:
         if not exchanges:
             return JSONResponse({"status": "ok", "appended": 0}, headers=_cors_headers())
 
-        # ⛔ Was os.path.join(BASE_DIR, "cartridges") -- the folder beside this file rather
-        #   than the folder this instance was scoped to. Unreachable from a confined stdio
-        #   instance (this is the HTTP sync route), so it was the least urgent of the four
-        #   escapes found by the 2026-12-07 write audit, but it is the same defect.
+        # ⛔ Was os.path.join(BASE_DIR, "cartridges") -- the folder beside this file rather than
+        #   the folder this instance was scoped to. The 2026-12-07 write audit found it here;
+        #   the fleet found the same site independently in `7206b08` and sent it to DATA_DIR.
+        # ⭐ `default_save_dir()` now satisfies BOTH readings, because DATA_DIR's own directory
+        #   is first in CARTRIDGE_DIRS when it is set, and an explicit MEMBOT_CARTRIDGE_DIRS
+        #   replaces the list entirely. ⇒ Confinement wins when both are set, by construction
+        #   rather than by a precedence rule someone has to remember.
         # ⚠ These files GROW: the default folder already holds a 72 MB and a 25 MB one.
         cart_dir = default_save_dir()
         os.makedirs(cart_dir, exist_ok=True)

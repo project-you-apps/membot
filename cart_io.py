@@ -46,7 +46,43 @@ import numpy as np
 
 log = logging.getLogger("membot")
 
+# ⚠ A relative MEMBOT_DATA_DIR is resolved ONCE, here, so it does not move with a later
+#   chdir. That hardening is the fleet's (`1e154b1`, from legion's review of #15).
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# ═════════════════════════════════════════════════════════════════════════════
+# WHERE THIS SERVER WRITES — MEMBOT_DATA_DIR
+# ═════════════════════════════════════════════════════════════════════════════
+#
+# ⭐⭐ ADOPTED FROM THE FLEET, 2026-11-30: `dp-web4` / seat `sprout-claude`, commits
+#   `7206b08`, `1e154b1`, `58c6b77`, reviewed twice (legion on #15, a second review
+#   finding on #16). Their motivation is not ours and that is the point:
+#
+#     MEMBOT_DATA_DIR    -- "where may I WRITE?"  An instance whose code copy is
+#                           read-only, or owned by another account, could not start
+#                           because the log, saved carts, mempacks and sync files were
+#                           all written beside `membot_server.py`. (SAGE #834: an
+#                           entity's own memory server, from a root-owned code copy.)
+#     MEMBOT_CARTRIDGE_DIRS -- "what may I SEE?"  The trust boundary, below.
+#
+# ⇒ TWO QUESTIONS, TWO KNOBS. Collapsing them would be wrong in both directions, and
+#   our own 2026-12-07 fix had collapsed them: it resolved the write target from
+#   `CARTRIDGE_DIRS[0]`, which under this model can legitimately be a READ-ONLY
+#   directory shipped beside the code.
+#
+# ⭐⭐⭐ AND THEY COMPOSE WITHOUT A PRECEDENCE RULE, which is why this shape was worth
+#   taking rather than inventing one:
+#
+#     MEMBOT_CARTRIDGE_DIRS set -> it REPLACES this list, so `CARTRIDGE_DIRS[0]` is the
+#                                  sandbox and writes land there. The security boundary
+#                                  wins BY CONSTRUCTION.
+#     MEMBOT_DATA_DIR set       -> DATA_DIR's own directories come FIRST below, so
+#                                  `CARTRIDGE_DIRS[0]` is `DATA_DIR/cartridges`.
+#     neither                   -> byte-for-byte what it was before.
+#
+#   ⇒ Nobody has to remember which knob wins. Ordering does it.
+DATA_DIR = os.path.abspath(os.environ["MEMBOT_DATA_DIR"].strip()) \
+    if os.environ.get("MEMBOT_DATA_DIR", "").strip() else BASE_DIR
 
 # ----------------------------------------------------------------------------------
 # ⭐⭐ THE LIMITS LIVE IN THE GATE, NOT HERE. `cart_gauntlet.Limits` is the single
@@ -155,9 +191,20 @@ if _ENV_CART_DIRS:
     CARTRIDGE_DIRS = [os.path.abspath(p.strip())
                       for p in _ENV_CART_DIRS.split(os.pathsep) if p.strip()]
 else:
+    # ⭐ DATA_DIR's own directories come FIRST, so `CARTRIDGE_DIRS[0]` is the write target.
+    #   Then, only when DATA_DIR is somewhere else, the ones shipped beside the code --
+    #   READ, NEVER WRITTEN. That ordering is the fleet's (`7206b08`) and their
+    #   `tests/test_data_dir.py` asserts it: *"cartridges shipped beside the code are
+    #   still read, AFTER the data directory's own."*
+    # ⚠ Unset, DATA_DIR == BASE_DIR, the `realpath` check skips the second group, and this
+    #   list is identical to what it has always been. Listed once, not twice.
     CARTRIDGE_DIRS = [
-        os.path.join(BASE_DIR, "cartridges"),
+        os.path.join(DATA_DIR, "cartridges"),
+        os.path.join(DATA_DIR, "data"),
+    ] + ([] if os.path.realpath(DATA_DIR) == os.path.realpath(BASE_DIR) else [
+        os.path.join(BASE_DIR, "cartridges"),   # shipped with a read-only code copy
         os.path.join(BASE_DIR, "data"),
+    ]) + [
         os.path.join(BASE_DIR, "..", "vector-benchmark-demo", "cuda", "webgpu", "cartridges"),
         os.path.join(BASE_DIR, "..", "vector-benchmark-demo", "cuda", "cartridges"),
         os.path.join(BASE_DIR, "..", "vector-benchmark-demo", "cuda", "self_contained_cart_test"),
@@ -215,6 +262,17 @@ def default_save_dir() -> str:
       existing deployment keeps writing exactly where it wrote before. Confined,
       it is the sandbox. That equivalence is what makes the fix safe to ship
       without a migration.
+
+    ⭐⭐ AND IT NOW ANSWERS THE FLEET'S QUESTION TOO, without a precedence rule.
+      `MEMBOT_DATA_DIR` puts its own directories first in the list, so this
+      returns `DATA_DIR/cartridges` when that is set; an explicit
+      `MEMBOT_CARTRIDGE_DIRS` replaces the list outright, so the confinement wins
+      when both are set. ⇒ The ordering of the list IS the precedence, which is why
+      there is no `if` here deciding between two knobs.
+      ⚠ Which also corrects something this function used to get wrong: under the
+        fleet's model `CARTRIDGE_DIRS` can legitimately contain a directory that is
+        READ-ONLY -- one shipped beside a read-only code copy. Those are placed
+        AFTER DATA_DIR's own, so `[0]` is never the read-only one.
 
     ⚠ Reads the module global at CALL time, deliberately. Tests and embedders
       rebind `cart_io.CARTRIDGE_DIRS`; a value captured at import would silently
