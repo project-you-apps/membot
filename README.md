@@ -234,6 +234,28 @@ Further hardening is underway; this section will say more as it lands.
 
 ---
 
+## Recent fixes worth pulling
+
+**2026-12-01 — `/api/save` could overwrite a cart the caller had not mounted.**
+
+`save_cartridge` accepted a destination name as sufficient reason to write. Because the REST
+route always supplies a name, a caller with nothing mounted could name an existing cart and have
+the empty session written over it. ⚠ The cart's `embeddings` array came back malformed, so every
+later mount of it failed — and the route reported `{"status": "ok"}`, so nothing surfaced.
+
+⇒ **A name now says where to write, never what to write:** with no cart mounted the save is
+refused. Saving a mounted cart under a new name — a copy — is unchanged.
+
+⛔ **If you run a writable HTTP Membot, pull this.** The stale-write guard that would otherwise
+catch a clobbering save is conditioned on a mounted cart, so it was inactive in exactly this
+case; both protections were bypassed by one condition.
+
+Covered by `tests/test_save_refuses_without_a_mount.py`, which asserts the refusal, that the file
+on disk is byte-for-byte unchanged, and that save-as-a-copy still works. ⭐ That last arm is the
+one that matters: a fix which simply stopped all saves would pass the first two.
+
+---
+
 ## Roadmap, stated as roadmap
 
 | | state |

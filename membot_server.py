@@ -8644,8 +8644,27 @@ def save_cartridge(name: str = "", session_id: str = "") -> str:
     if blocked:
         return f"{blocked} save_cartridge is disabled."
 
-    if state["cartridge_name"] is None and not name:
-        return "No cartridge to save. Mount one first or provide a name."
+    # ⛔⛔ THE `and not name` THAT USED TO BE HERE WAS UNAUTHENTICATED DATA LOSS.
+    #   Measured 2026-12-01 by tests/test_rest_writes_are_journaled.py, which hit it by
+    #   accident while testing something else.
+    #
+    #   `/api/save` ALWAYS supplies a name, so with nothing mounted the old condition was
+    #   False and the save proceeded: `save_path` became cartridges/<name>.cart.npz and the
+    #   EMPTY session's arrays were written over whatever lived there. A valid cart came
+    #   back with `embeddings` as a 0-d object array, so every later mount of it died on
+    #   `len() of unsized object`. The route reported `{"status": "ok"}`.
+    #
+    #   ⚠ And the stale-write guard below could not catch it: that one is conditioned on
+    #     `state.get("cartridge_path")`, which is None when nothing is mounted. ⇒ BOTH
+    #     protections were bypassed by the same condition, which is why "save as a new
+    #     name" looked safe -- it is, but only when something is mounted to copy FROM.
+    #
+    # ⇒ You cannot save what you have not mounted. A name selects the DESTINATION; it was
+    #   never a source. Save-as-a-copy is unaffected: with a cart mounted,
+    #   `cartridge_name` is set and a different `name` still writes a copy.
+    if state["cartridge_name"] is None:
+        return ("No cartridge to save. Mount one first.\n"
+                "A name alone is not enough: it names where to write, not what to write.")
 
     try:
         save_name = sanitize_name(name or state["cartridge_name"])
