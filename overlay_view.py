@@ -1,4 +1,4 @@
-"""Let a PERSON see what a seat has been warm on. The Memport seed.
+"""Let a PERSON see what a seat has been warm on. The seed of a future product.
 
 ⛔⛔ WHY THIS EXISTS. Audited 2026-11-23: *"nobody but the agent"* can see a
 seat's Hot Stack. `seat_hot_stack` is an MCP tool the AGENT calls about ITSELF.
@@ -8,7 +8,7 @@ is indistinguishable from an absent one.
 
 ⇒ Andy, 2026-11-24: *"How will anyone notice the Hot Stack even working though?
 Unless they know it's in the carts?"* ⭐ This is the smallest honest answer, and
-the first real data source for a Memport dashboard: the dashboard becomes a VIEW
+the first real data source for our upcoming dashboard: the dashboard becomes a VIEW
 OF SOMETHING REAL rather than a claim with a chart on it.
 
 ⭐⭐ IT READS; IT NEVER WRITES. Opening this must not change what it reports.
