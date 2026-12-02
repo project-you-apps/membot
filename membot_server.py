@@ -2224,6 +2224,18 @@ def save_as_npz(path: str, embeddings: np.ndarray, texts: list[str],
       `tests/test_save_roundtrip_is_lossless.py` asserts on a cart carrying all
       four, with a control proving the test can fail.
     """
+    # ⛔ `None` EMBEDDINGS USED TO BE WRITTEN AS A 0-d OBJECT ARRAY. `np.savez` stores
+    #   None as a pickled scalar, so the saved cart came back with `embeddings.ndim == 0`
+    #   and every later mount died on "len() of unsized object" -- the exact signature
+    #   left by the save bug fixed on 2026-12-01. ⇒ Refuse the impossible case and
+    #   normalize the legitimate one, so a bad shape cannot reach the file at all.
+    # ⭐ Ported from the fleet (dp-web4, 33d2e14). This is PREVENTION where Monday's fix
+    #   was cure: that one stopped the empty save, this one stops the unloadable artifact.
+    if embeddings is None:
+        if texts:
+            raise ValueError("cannot save nonempty passages without embeddings")
+        embeddings = np.empty((0, 0), dtype=np.float32)
+
     compressed_texts = []
     for t in texts:
         compressed_texts.append(np.void(zlib.compress(t.encode("utf-8"), level=9)))
@@ -3568,9 +3580,51 @@ async def rest_embed(request: Request) -> JSONResponse:
         return JSONResponse({"status": "error", "error": str(e)}, status_code=500, headers=_cors_headers())
 
 
+def _save_outcome(result: str) -> tuple[str, int]:
+    """Map save_cartridge's TEXT return to (envelope status, HTTP code).
+
+    ⛔⛔ THE ENVELOPE USED TO BE UNCONDITIONAL. `rest_save` returned
+      {"status": "ok", "result": result} for every string `save_cartridge` produced --
+      including its own refusals. So the data-loss fix of 2026-12-01 refused correctly
+      and the route reported the refusal as a success. ⚠ That fix's own comment says
+      "The route reported {"status": "ok"}", and the sentence stayed true of the REST
+      surface for another day.
+
+    ⚠ And the test written alongside that fix could not see it: it decided the outcome
+      with `"No cartridge to save" in str(result)` -- sniffing for the FAILURE string --
+      printed the HTTP status into a detail field, and never asserted on it. It passed
+      6/6 against a route that reported every outcome as ok.
+
+    ⭐ PORTED FROM THE FLEET (dp-web4, codex/membot-save-outcome, 69db70f). THE RULE IS
+      FAIL-CLOSED: match an EXPLICIT SUCCESS and treat everything else as an error.
+      Sniffing for failure is the fragile direction, because it reports success for any
+      outcome nobody thought to enumerate -- which is how this survived.
+
+    ⚠ `startswith`, not `in`: "Not Saved 'x'" must never read as success.
+    ⓘ The fleet's third branch ("Save outcome unknown" -> 500) is NOT ported: we have no
+      producer for that string, and a branch nothing can reach is a claim rather than a
+      check. It arrives with their staged-publication work if we take that too.
+    """
+    text = result if isinstance(result, str) else str(result)
+    if text.startswith("Saved '"):
+        return "ok", 200
+    if text.startswith("Save error:"):
+        return "error", 500
+    # Everything else refused and wrote nothing: a read-only server, no mount, a
+    # rejected name, a stale-generation refusal.
+    return "error", 409
+
+
 @mcp.custom_route("/api/save", methods=["POST", "OPTIONS"])
 async def rest_save(request: Request) -> JSONResponse:
-    """REST wrapper for save_cartridge — persist to disk."""
+    """REST wrapper for save_cartridge — persist to disk.
+
+    ⛔ DO NOT INSERT ANYTHING BETWEEN THE DECORATOR ABOVE AND THIS `async def`. A helper
+      dropped in there is what `@mcp.custom_route` registers, so /api/save becomes a
+      function that returns a tuple, Starlette gets a non-Response, and EVERY call answers
+      500 with a non-JSON body. ⚠ It parses, imports and starts cleanly; it fails only when
+      called -- done and caught 2026-12-02.
+    """
     if request.method == "OPTIONS":
         return JSONResponse({}, headers=_cors_headers(request, write=True))
     refusal = _refuse_browser_write(request)
@@ -3604,7 +3658,10 @@ async def rest_save(request: Request) -> JSONResponse:
         _call = getattr(save_cartridge, 'fn', save_cartridge)
         with seat_identity.derived_seat(session_id):
             result = _call(name=name, session_id=session_id)
-        return JSONResponse({"status": "ok", "result": result}, headers=_cors_headers())
+        # ⇒ See `_save_outcome`: the caller is told what happened, fail-closed.
+        status, code = _save_outcome(result)
+        return JSONResponse({"status": status, "result": result},
+                            status_code=code, headers=_cors_headers())
     except Exception as e:
         log.error(f"REST /api/save error: {e}")
         return JSONResponse({"status": "error", "error": str(e)}, status_code=500, headers=_cors_headers())

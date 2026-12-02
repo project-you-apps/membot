@@ -777,6 +777,20 @@ def load_npz_cartridge(path: str) -> dict:
     else:
         result["texts"] = []
 
+    # ⛔ A LEGACY EMPTY SAVE SERIALIZED None AS A 0-d OBJECT ARRAY, and every mount of
+    #   such a cart died on "len() of unsized object". ⚠ Carts in that shape ALREADY
+    #   EXIST on disk -- the save bug fixed 2026-12-01 produced them -- so refusing the
+    #   shape at write time (`save_as_npz`) is not sufficient on its own: the ones
+    #   already written still have to open.
+    # ⚠ NARROW ON PURPOSE: only the exact legacy shape, and only when there are no
+    #   texts. Widening it would conceal a genuinely malformed non-empty cart as an
+    #   empty one, which is the failure mode this whole area keeps producing.
+    # ⭐ Ported from the fleet (dp-web4, 33d2e14).
+    _emb = result.get("embeddings")
+    if (not result["texts"] and isinstance(_emb, np.ndarray) and _emb.ndim == 0
+            and _emb.dtype == object and _emb.item() is None):
+        result["embeddings"] = np.empty((0, 0), dtype=np.float32)
+
     # ⭐ RAW MEMBERS KEPT FOR LOSSLESS RESAVE. Added 2026-11-19.
     #
     # ⛔ The server's save path used to write embeddings, passages, compressed_texts

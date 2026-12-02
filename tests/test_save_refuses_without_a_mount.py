@@ -72,20 +72,36 @@ def free_port():
 
 
 def post(port, path, body):
+    """Returns (status, parsed_body).
+
+    ⛔⛔ THIS USED TO RETURN (e.code, None) ON A 4xx/5xx, DISCARDING THE BODY -- and that
+      turned this whole file red on 2026-12-02 for a reason that was not a regression.
+      urllib raises HTTPError for an error status and the response body is still on the
+      exception object. ⇒ The moment /api/save began reporting its refusals honestly
+      (409, per `_save_outcome`), arms 2 and 4 stopped being able to READ the refusal
+      they assert on, so a correct fix looked like it broke the test that proved it.
+    ⭐ The arms below also now assert on the ENVELOPE, not only the result string. The
+      original version sniffed `"No cartridge to save" in result` and printed the HTTP
+      status into a detail field without asserting it, so it passed 6/6 while the route
+      answered 200 {"status": "ok"} to every refusal. See
+      tests/test_save_reports_its_outcome.py, which exists for that claim.
+    """
     data = json.dumps(body).encode()
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method="POST")
     req.add_header("Content-Type", "application/json")
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             raw = r.read().decode("utf-8", "replace")
-            try:
-                return r.status, json.loads(raw)
-            except Exception:
-                return r.status, None
+            status = r.status
     except urllib.error.HTTPError as e:
-        return e.code, None
+        raw = e.read().decode("utf-8", "replace") if e.fp is not None else ""
+        status = e.code
     except Exception:
         return None, None
+    try:
+        return status, json.loads(raw)
+    except Exception:
+        return status, None
 
 
 def wait_up(port, timeout=240):
