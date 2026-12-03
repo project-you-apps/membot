@@ -236,6 +236,35 @@ Further hardening is underway; this section will say more as it lands.
 
 ## Recent fixes worth pulling
 
+**2026-12-02 — `/api/save` reported every outcome as `{"status": "ok"}`, refusals included.**
+
+⚠ **This is the other half of the fix below, and the entry below reads as though it were already
+done.** It was not. The 12-01 fix made `save_cartridge` refuse a save with nothing mounted, which
+was correct. ⛔ But the REST route ended with an unconditional success envelope, so the refusal
+came back as `HTTP 200` with `{"status": "ok"}` and the explanation buried in the `result` string.
+Every non-success return behaved the same way — an invalid cartridge name also answered `200 ok`.
+
+⇒ **`/api/save` now answers `200` only on an actual save.** A refusal is `409`, a server-side
+failure is `500`, and `status` is `"error"` in both cases. The `result` string is unchanged, so a
+caller that reads `result` sees exactly what it saw before.
+
+⛔ **If you check the envelope, this changes what you see — and that is the point.** A client that
+treated `status: "ok"` as "saved" was being told the wrong thing on every refusal. ⚠ If you
+pre-date this fix, do not trust `status` on `/api/save`: read the `result` string, which has
+always been accurate.
+
+ⓘ The rule is fail-closed: an explicit success is success, and anything else is an error.
+Covered by `tests/test_save_reports_its_outcome.py`. ⭐ Its control arm — that a save which
+*succeeds* still reports `ok` — is the one that earned its keep: a mistake during the fix made
+the route fail on every call, and the three refusal arms all passed anyway, because "not ok" is
+satisfied by "nothing works."
+
+Also in this change: a cart saved with no embeddings is no longer written as a zero-dimensional
+array, and carts already on disk in that shape now load instead of failing on
+`len() of unsized object`. ⭐ Both ported from MetaLINXX's fleet work, with thanks.
+
+---
+
 **2026-12-01 — `/api/save` could overwrite a cart the caller had not mounted.**
 
 `save_cartridge` accepted a destination name as sufficient reason to write. Because the REST
