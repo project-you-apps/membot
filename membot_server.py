@@ -3400,14 +3400,62 @@ def _create_empty_cartridge(name: str) -> str:
     os.makedirs(target_dir, exist_ok=True)
     path = os.path.join(target_dir, f"{name}.cart.npz")
     if not os.path.exists(path):
+        empty = np.zeros((0, 768), dtype=np.float32)
         np.savez_compressed(
             path,
-            embeddings=np.zeros((0, 768), dtype=np.float32),
+            embeddings=empty,
             passages=np.array([], dtype=object),
             compressed_texts=np.array([], dtype=object),
             version="mcp-v3",
         )
+        # ⛔⛔ WITHOUT THIS THE CART IS UNMOUNTABLE, and it reported success anyway.
+        #   Measured 2026-12-03: `mount_cartridge` runs `verify_manifest`, which answers
+        #   `[NO_MANIFEST] no manifest at <name>_manifest.json. An unverifiable cartridge
+        #   is not a verified one.` ⇒ The mount is then refused with `SECURITY: ...
+        #   Refusing to mount.` for every cart this function ever made.
+        #
+        # ⚠ AND THE RECORDED ROOT CAUSE WAS WRONG. The 12-01 note blamed a key mismatch --
+        #   this writing `passages` while the mount reads `data["texts"]`. It does not:
+        #   the mount loads through `load_cartridge_safe`, which maps `passages` to
+        #   `texts`. A cart written exactly as above loads fine. The gate was always the
+        #   cause, and the gate is RIGHT; this function was incomplete.
+        #
+        # ⛔ DELIBERATELY INSIDE THE `if`: only a cart we just created gets a manifest.
+        #   Writing one for a cart that already exists would bless whatever is on disk,
+        #   which is precisely what the integrity check exists to prevent. An existing
+        #   cart missing its manifest is a REPAIR, and repair belongs in
+        #   scripts/rebuild_manifests.py where a person runs it deliberately.
+        save_manifest(path, empty, 0, texts=[])
     return path
+
+
+def _mount_outcome(result: str) -> tuple[str, int]:
+    """Map mount_cartridge's TEXT return to (envelope status, HTTP code).
+
+    ⛔⛔ SAME BUG AS `/api/save` HAD, FOUND THE SAME WAY. `rest_mount` returned
+      {"status": "ok", "result": result, "created": created} unconditionally, so a cart
+      refused by the integrity gate came back as **HTTP 200 with status "ok"** and the
+      words `SECURITY: ... Refusing to mount.` buried in `result`.
+
+    ⚠ That is why the auto_create defect stayed invisible: the creation call said ok, and
+      the later failed mount said ok too. A client following the documented path is told
+      success twice and ends up with a dead artifact.
+
+    ⭐ Same fail-closed rule as `_save_outcome`: match an EXPLICIT SUCCESS, treat
+      everything else as an error. Everything in the else branch -- a security refusal, a
+      pool-budget refusal, "too large", a missing cart -- mounted nothing.
+
+    ⓘ `Failed to mount` is the generic exception handler, so it earns a 500. A refusal is
+      a 409 rather than a 403 because an unverifiable cartridge is a bad-state problem,
+      not a permission problem. ⬜ A missing cart arguably deserves 404; not split out
+      today because the fail-closed default is already correct for it.
+    """
+    text = result if isinstance(result, str) else str(result)
+    if text.startswith("Mounted "):
+        return "ok", 200
+    if text.startswith("Failed to mount"):
+        return "error", 500
+    return "error", 409
 
 
 @mcp.custom_route("/api/mount", methods=["POST", "OPTIONS"])
@@ -3475,7 +3523,20 @@ async def rest_mount(request: Request) -> JSONResponse:
         # mount lands in `default` -- measured 2026-11-15. See _rest_seat.
         with seat_identity.derived_seat(session_id):
             result = _call(name=name, session_id=session_id, owner_id=owner_id)
-        return JSONResponse({"status": "ok", "result": result, "created": created}, headers=_cors_headers())
+        # ⇒ See `_mount_outcome`: a refusal is reported as a refusal. `created` still
+        #   reports whether a file was written, because a caller that created a cart and
+        #   then failed to mount it needs to know the file is there.
+        status, code = _mount_outcome(result)
+        payload = {"status": status, "result": result, "created": created}
+        if status != "ok":
+            # ⭐⭐ THE BUILT-IN APP CHECKS `d.error`, NOT `status`. membot_server.py's own
+            #   UI does `if(d.error){toast(d.error,'error');}` -- so without this key a
+            #   refused mount renders as SILENCE in the interface, which is exactly how
+            #   this route's refusals have always behaved. ⇒ Setting it makes the refusal
+            #   visible to the legacy convention and the new one at the same time, and it
+            #   matches the shape the 500 handler below has always returned.
+            payload["error"] = result
+        return JSONResponse(payload, status_code=code, headers=_cors_headers())
     except Exception as e:
         log.error(f"REST /api/mount error: {e}")
         return JSONResponse({"status": "error", "error": str(e)}, status_code=500, headers=_cors_headers())
@@ -3660,8 +3721,12 @@ async def rest_save(request: Request) -> JSONResponse:
             result = _call(name=name, session_id=session_id)
         # ⇒ See `_save_outcome`: the caller is told what happened, fail-closed.
         status, code = _save_outcome(result)
-        return JSONResponse({"status": status, "result": result},
-                            status_code=code, headers=_cors_headers())
+        payload = {"status": status, "result": result}
+        if status != "ok":
+            # ⭐ Same reason as rest_mount: a client written against the 500 handler reads
+            #   `error`, not `status`. Additive, so nothing that reads `result` changes.
+            payload["error"] = result
+        return JSONResponse(payload, status_code=code, headers=_cors_headers())
     except Exception as e:
         log.error(f"REST /api/save error: {e}")
         return JSONResponse({"status": "error", "error": str(e)}, status_code=500, headers=_cors_headers())

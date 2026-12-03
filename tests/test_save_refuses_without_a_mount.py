@@ -178,7 +178,12 @@ def main():
         #   it as a regression in the save guard, which is how a fix gets blamed for a
         #   defect it did not cause.
         s, body = post(port, "/api/mount", {"name": MOUNTABLE, "session_id": SEAT})
-        mounted = "ailed to mount" not in str((body or {}).get("result", ""))
+        # ⛔ WAS `"ailed to mount" not in result`, which is FAIL-OPEN: that string is the
+        #   generic exception handler, while an integrity refusal answers `SECURITY: ...
+        #   Refusing to mount.` and contains no such substring. ⇒ This arm reported
+        #   "mounted" for a cart refused on security grounds. Corrected 2026-12-03 while
+        #   fixing auto_create, which is where the refusal string was finally read.
+        mounted = str((body or {}).get("result", "")).startswith("Mounted")
         check("5a · a real cart mounts (precondition for 5b)", mounted,
               f"result={str((body or {}).get('result', ''))[:70]}")
         s, body = post(port, "/api/save", {"name": COPY, "session_id": SEAT})

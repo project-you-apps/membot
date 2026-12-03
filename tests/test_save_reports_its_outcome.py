@@ -144,7 +144,12 @@ def main():
 
         # ------------------------------------------------ 0 · precondition for 4 and 5
         s, body = post(port, "/api/mount", {"name": MOUNTABLE, "session_id": SEAT})
-        mounted = "ailed to mount" not in str((body or {}).get("result", ""))
+        # ⛔ WAS `"ailed to mount" not in result`, which is FAIL-OPEN. That string is the
+        #   generic exception handler (membot_server.py), but an integrity refusal answers
+        #   `SECURITY: ... Refusing to mount.` and contains no such substring. ⇒ The old
+        #   check reported "mounted" for a cart refused on security grounds. Sniff for
+        #   SUCCESS -- the same rule this file's own subject applies to /api/save.
+        mounted = str((body or {}).get("result", "")).startswith("Mounted")
         check("0 · control: a real cart mounts", mounted,
               f"status={s} result={str((body or {}).get('result', ''))[:60]}")
 
