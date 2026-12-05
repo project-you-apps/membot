@@ -23,6 +23,58 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import membot_server as mb
+
+
+def _tool(name):
+    """The plain Python function behind an @mcp.tool(), callable directly.
+
+    WITHOUT THIS THE WHOLE BRIDGE IS DEAD. Measured 2026-12-05 against the
+    installed fastmcp 2.14.5: @mcp.tool() returns a FunctionTool object and
+    callable(membot_server.memory_search) is False. Every endpoint here called
+    mb.<tool>(...) directly, so every request raised
+    "TypeError: 'FunctionTool' object is not callable" before reaching any
+    logic. This is pre-existing and version-driven -- an older fastmcp returned
+    the bare function, so the code was correct when written and stopped being
+    correct without anyone touching it. SNARC's membot-bridge.ts talks to this.
+
+    Resolving through .fn with a fallback keeps it working under both, so the
+    bridge does not break again on the next fastmcp bump in either direction.
+    """
+    obj = getattr(mb, name)
+    fn = getattr(obj, "fn", None)
+    if fn is not None and callable(fn):
+        return fn
+    if callable(obj):
+        return obj
+    raise RuntimeError(
+        f"membot_server.{name} is a {type(obj).__name__} with no callable .fn; "
+        "the MCP decorator's return type changed again")
+
+
+def _parse_search_meta(text):
+    """Pull the MEMBOT-META line off a search reply. Returns a dict, or None.
+
+    The meta line is always FIRST, so this reads one line and stops rather than
+    scanning a reply that may carry hundreds of lines of passages.
+
+    Returns None rather than {} when there is no meta line, and the caller must
+    treat that as NOT ok. A reply without one came from a path that was never
+    wired, or from an older server -- either way the caller cannot tell "looked
+    and found nothing" from "never looked", which is the exact condition this
+    protocol exists to remove. Silence is not success.
+    """
+    if not text:
+        return None
+    prefix = getattr(mb, 'SEARCH_META_PREFIX', 'MEMBOT-META ')
+    first = text.split("\n", 1)[0]
+    if not first.startswith(prefix):
+        return None
+    try:
+        parsed = json.loads(first[len(prefix):])
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
 import service_identity
 
 # Auto-mount default cartridge on startup
@@ -41,7 +93,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length)) if length else {}
 
         if self.path == '/store':
-            result = mb.memory_store(
+            result = _tool('memory_store')(
                 content=body.get('content', ''),
                 tags=body.get('tags', ''),
                 session_id=_default_session,
@@ -49,23 +101,35 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._json({'ok': 'Stored' in result, 'msg': result})
 
         elif self.path == '/search':
-            result = mb.memory_search(
+            result = _tool('memory_search')(
                 query=body.get('query', ''),
                 top_k=body.get('top_k', 5),
                 verbose=body.get('verbose', False),
                 session_id=_default_session,
             )
-            self._json({'ok': True, 'raw': result})
+            # WAS {'ok': True} UNCONDITIONALLY, found 2026-12-05. Search could
+            # not report failure over REST at all -- the same fail-open that
+            # /save and /mount were fixed for. A thrown search, an unmounted
+            # session and an empty result all arrived identical.
+            # SNIFF FOR SUCCESS, DEFAULT EVERYTHING ELSE TO FAILURE. no_match
+            # and no_visible_match ARE ok: the search ran and the honest answer
+            # was nothing. That is the distinction this whole change is for.
+            meta = _parse_search_meta(result)
+            status = meta.get('status') if meta else None
+            self._json({'ok': status in ('ok', 'no_match', 'no_visible_match'),
+                        'status': status,
+                        'meta': meta,
+                        'raw': result})
 
         elif self.path == '/mount':
-            result = mb.mount_cartridge(
+            result = _tool('mount_cartridge')(
                 name=body.get('name', ''),
                 session_id=_default_session,
             )
             self._json({'ok': 'Mounted' in result, 'msg': result})
 
         elif self.path == '/save':
-            result = mb.save_cartridge(session_id=_default_session)
+            result = _tool('save_cartridge')(session_id=_default_session)
             self._json({'ok': 'Saved' in result, 'msg': result})
 
         else:
@@ -73,7 +137,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == '/status':
-            result = mb.get_status(session_id=_default_session)
+            result = _tool('get_status')(session_id=_default_session)
             # ⭐ WHICH PROGRAM AND WHICH BUILD, and here it matters more than on the
             # MCP server. This bridge is a SECOND server in the same directory with
             # none of that one's protections: no authentication, unconditionally

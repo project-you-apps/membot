@@ -7642,6 +7642,125 @@ def seat_hot_stack(top_k: int = 8, session_id: str = "") -> str:
     return "\n".join(lines)
 
 
+# =============================================================================
+# THE COVERAGE LINE  —  one machine-readable line in front of every search reply
+# =============================================================================
+# WHY IT EXISTS, in the words of the person who asked for it (Dennis Palatov,
+# MetaLINXX, 2026-12-03):
+#
+#   "structured results (id, score, cartridge), a coverage line with every
+#    search ('searched N memories in cartridge X') so 'no hit' can be told
+#    apart from 'didn't look', and mount failures as errors rather than text."
+#
+# ⛔ AND THE COST OF NOT HAVING IT, also his: "on 9-08 an unnoticed mount
+#    failure lost 223 memories." A caller could not tell an empty answer from an
+#    absent one, so it kept writing into nothing.
+#
+# ⭐ WHAT WAS ACTUALLY WRONG, measured 2026-12-05. The coverage line was not
+#   missing, it was HALF BUILT, which is worse:
+#     - the no-match paths said "searched N memories" but never named the cart
+#     - the success path named the cart but reported "N results", a DIFFERENT N
+#       that reads exactly like a coverage count
+#     - "no cartridge mounted", "cartridge is empty", "query too long" and the
+#       SearchBusy refusal said neither, and those are exactly the cases that
+#       mean WE NEVER LOOKED
+#   ⇒ A caller that learned to parse one path got silence from the others.
+#
+# ⭐⭐ SO `status` IS THE POINT, and it is an ENUM, never prose. ⭐⭐⭐ AND THIS
+#   FILE ALREADY KNEW WHY, in the comment above the hidden-hits branch:
+#       "'Nothing found' and 'everything found was hidden by you' are very
+#        different facts, and only one of them means you should change the
+#        query."
+#   That is Dennis's distinction, written here first and only ever expressed as
+#   English. ⇒ `no_visible_match` makes it a field, so a machine can act on it.
+#
+# ⚠ THE PROSE BELOW THE LINE IS UNCHANGED, ON PURPOSE. The header is the
+#   structured INDEX; the existing text is the PAYLOAD. Nothing that reads the
+#   text today has to change, which is why this ships without a migration --
+#   and it must ship that way, because Dennis runs his own fork across six
+#   machines and the only thing we control is whether pulling is safe.
+#
+# ⛔⛔ TWO CONSTRAINTS THAT ARE NOT STYLE, both measured against real consumers:
+#   1. NO BRACKETED BARE DECIMAL may appear in this line. The fleet suite counts
+#      results with re.findall(r'\[\d+\.\d+\]', result); a `[0.731]` in the
+#      header is counted as an extra result and top_k fails for a reason that
+#      has nothing to do with top_k.
+#   2. ASCII ONLY, and ONE LINE. The console is cp1252 and a marker glyph raises
+#      UnicodeEncodeError there. json.dumps(ensure_ascii=True) with compact
+#      separators gives both for free.
+# =============================================================================
+
+SEARCH_META_PREFIX = "MEMBOT-META "
+SEARCH_META_VERSION = 1
+
+# Every value `status` may take. ⛔ A new one goes here FIRST: a consumer that
+# switches on this field needs the set closed, greppable and in one place.
+SEARCH_STATUS = (
+    "ok",                # searched, and returned at least one visible result
+    "no_match",          # searched, and nothing cleared the threshold
+    "no_visible_match",  # searched, hits EXISTED, all hidden by this seat
+    "not_mounted",       # DID NOT LOOK - no cartridge on this session
+    "empty_cart",        # DID NOT LOOK - no embeddings and no sign bits
+    "bad_query",         # DID NOT LOOK - refused before any search
+    "busy",              # DID NOT LOOK - no search slot free (SearchBusy)
+    "error",             # looked and threw; `note` carries the exception text
+)
+
+# ⭐ The three that mean the corpus was never consulted. Kept as a set so a
+#   caller can ask the question directly instead of re-deriving the list, and
+#   so adding a status forces a decision about which side it falls on.
+SEARCH_DID_NOT_LOOK = frozenset({"not_mounted", "empty_cart", "bad_query", "busy"})
+
+
+def _search_meta(status, op="search", cartridge=None, searched=0, returned=0,
+                 ms=0.0, mode="", results=None, note="", extra=None):
+    """One line: SEARCH_META_PREFIX + compact JSON. Never raises.
+
+    ⚠ `searched` is the number of memories ACTUALLY SCANNED, not the number
+      returned. For every "did not look" status it must be 0, and that zero is
+      the whole signal.
+
+    ⛔⛔ WHICH IS WHY `searched=None` IS ALLOWED AND MEANS "LOOKED, COUNT
+      UNKNOWN". 0 carries the strongest claim in this protocol -- nothing was
+      examined -- so a backend that does not report its coverage must never be
+      rendered as 0. That would assert the 9-08 failure condition by accident,
+      in the very field built to detect it. ⇒ null instead: 0 did not look,
+      null looked but cannot say, N looked at N.
+    """
+    if status not in SEARCH_STATUS:
+        # ⛔ Do not silently accept an unknown status: a typo would otherwise
+        #   reach a consumer as a valid-looking value it does not handle.
+        log.warning(f"_search_meta: unknown status '{status}', recording as error")
+        note = f"unknown status '{status}'; {note}".strip("; ")
+        status = "error"
+    payload = {
+        "v": SEARCH_META_VERSION,
+        "op": op,
+        "status": status,
+        "looked": status not in SEARCH_DID_NOT_LOOK,
+        "cartridge": cartridge,
+        "searched": None if searched is None else int(searched),
+        "returned": int(returned),
+        "ms": round(float(ms), 1),
+    }
+    if mode:
+        payload["mode"] = mode
+    if results:
+        payload["results"] = results
+    if note:
+        payload["note"] = str(note)[:300]
+    if extra:
+        payload.update(extra)
+    try:
+        line = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+    except Exception as e:  # pragma: no cover - a payload we built ourselves
+        log.error(f"_search_meta serialisation failed: {e}")
+        line = json.dumps({"v": SEARCH_META_VERSION, "op": op, "status": "error",
+                           "looked": False, "note": "meta serialisation failed"},
+                          ensure_ascii=True, separators=(",", ":"))
+    return SEARCH_META_PREFIX + line + "\n"
+
+
 @mcp.tool()
 def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: bool = False) -> str:
     """Search the mounted cartridge using lattice physics + embedding similarity.
@@ -7670,20 +7789,30 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
         3. Walk prev/next via the hints to read surrounding context
     """  # noqa: docstring kept generic for MCP schema — actual impl uses sign_zero Hamming
     if len(query) > MAX_QUERY_LENGTH:
-        return f"Query too long ({len(query)} chars). Max is {MAX_QUERY_LENGTH}."
+        # ⚠ No session resolved yet, so no cartridge can be named. searched=0.
+        return (_search_meta("bad_query", searched=0,
+                             note=f"query {len(query)} chars, max {MAX_QUERY_LENGTH}")
+                + f"Query too long ({len(query)} chars). Max is {MAX_QUERY_LENGTH}.")
 
     session_id = _resolve_session_id(session_id)
     state = _get_session(session_id)
     log.info(f"memory_search('{query[:60]}', top_k={top_k}, session={session_id})")
 
     if state["cartridge_name"] is None:
-        return "No cartridge mounted. Use mount_cartridge first."
+        # ⭐ THE CASE THE WHOLE COVERAGE LINE EXISTS FOR: nothing was searched.
+        #   An unnoticed mount failure lands here, and used to be indistinguishable
+        #   from an honest empty answer.
+        return (_search_meta("not_mounted", searched=0)
+                + "No cartridge mounted. Use mount_cartridge first.")
 
     has_embeddings = state.get("has_embeddings", True) and state["embeddings"] is not None and len(state["embeddings"]) > 0
     has_hamming = state["binary_corpus"] is not None
 
     if not has_embeddings and not has_hamming:
-        return "Cartridge is empty (no embeddings or sign bits)."
+        # ⚠ Mounted but unsearchable. Naming the cartridge here separates
+        #   "wrong cart mounted" from "no cart mounted".
+        return (_search_meta("empty_cart", cartridge=state["cartridge_name"], searched=0)
+                + "Cartridge is empty (no embeddings or sign bits).")
 
     # S7: bound concurrent CPU-bound searches. Taken BEFORE the embed, because the
     # transformer pass is half the cost; taking it after would leave the expensive
@@ -7693,7 +7822,13 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
         _slot.__enter__()
     except SearchBusy as e:
         log.warning(f"search rejected (no slot): session={session_id}")
-        return str(e)
+        # ⛔ A REFUSAL, NOT AN EMPTY RESULT, and the one most likely to be
+        #   misread: it happens under load, so the caller is busy too. Without
+        #   a status a retry-worthy refusal looks exactly like "nothing there",
+        #   and the caller moves on instead of trying again.
+        return (_search_meta("busy", cartridge=state["cartridge_name"], searched=0,
+                             note=str(e))
+                + str(e))
 
     try:
         t0 = time.time()
@@ -7809,6 +7944,17 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
         hippo = state.get("hippocampus")
         results = []
         hit_bodies = []          # FULL texts, for per-seat attention. See below.
+        # ⭐ Dennis's ask #1, "structured results (id, score, cartridge)". Every
+        #   field here is ALREADY computed and then rendered into prose and
+        #   discarded -- this collects it instead of recomputing anything.
+        # ⚠ `cart` repeats on each row although the header names it, so a single
+        #   row still identifies itself when lifted out and passed on alone.
+        # ⭐⭐ `heat` is ours, not his: the attention bonus is the Hot Stack's own
+        #   signal, and a consumer that wants to know WHY a passage ranked where
+        #   it did cannot otherwise tell relevance from recency.
+        # ⛔ No text in these rows. The header is the INDEX, the prose is the
+        #   PAYLOAD; duplicating 500-char snippets would double every reply.
+        structured = []
 
         # Passages THIS SEAT has hidden. Computed once per search rather than per hit;
         # for a seat that has hidden nothing this is an empty set and costs nothing.
@@ -7852,6 +7998,15 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
             # 500-char display form would yield keys that match nothing in the parent --
             # silently, with every overlay looking populated and resolving to zero.
             hit_bodies.append(text)
+            # ⚠ Appended here, AFTER both the threshold and the hidden-seat
+            #   checks, so the index contains exactly the rows the prose shows.
+            #   An index that disagreed with the payload would be worse than none.
+            _row = {"id": int(i),
+                    "score": round(float(final_score), 4),
+                    "cart": state["cartridge_name"]}
+            if hot_boost:
+                _row["heat"] = round(float(hot_boost), 4)
+            structured.append(_row)
             if len(text) > 500:
                 text = text[:500] + "..."
 
@@ -7892,15 +8047,35 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
         _overlay_record_hits(state, session_id, hit_bodies)
         _log_activity(session_id, "search", f"'{query[:40]}' → {len(boosted[:top_k])} results", elapsed_ms)
 
+        # ⭐ Read ONCE, before the branch, so every path below reports the SAME
+        #   number. The old code computed it separately on each branch, which is
+        #   how the branches drifted apart in the first place.
+        # ⛔ It must be OUTSIDE `if not results:` -- the first version of this
+        #   edit put it inside, which left the success path raising NameError.
+        #   A syntax check passes that happily; only reading the scope catches it.
+        n_searched = len(state["texts"])
+
         if not results:
             if hidden_hits:
                 # "Nothing found" and "everything found was hidden by you" are very
                 # different facts, and only one of them means you should change the query.
-                return (f"No visible matches for '{query}' — {hidden_hits} match(es) are "
-                        f"hidden by seat '{session_id}'. Use seat_hidden() to review or "
-                        f"seat_hide(indices, unhide=True) to restore. "
-                        f"(searched {len(state['texts'])} memories, {elapsed_ms:.0f}ms)")
-            return f"No relevant matches for '{query}' (searched {len(state['texts'])} memories, {elapsed_ms:.0f}ms)"
+                # ⭐⭐ That sentence is Dennis's ask, written here before he asked
+                #   it -- and until now it was only ever English. `no_visible_match`
+                #   plus the `hidden` count makes it actionable by a machine.
+                return (_search_meta("no_visible_match", cartridge=state["cartridge_name"],
+                                     searched=n_searched, returned=0, ms=elapsed_ms,
+                                     mode=search_mode, extra={"hidden": int(hidden_hits),
+                                                              "seat": session_id})
+                        + f"No visible matches for '{query}' — {hidden_hits} match(es) are "
+                          f"hidden by seat '{session_id}'. Use seat_hidden() to review or "
+                          f"seat_hide(indices, unhide=True) to restore. "
+                          f"(searched {n_searched} memories, {elapsed_ms:.0f}ms)")
+            # ⭐ no_match, NOT not_mounted: we looked at n_searched and found
+            #   nothing. This is the distinction the 9-08 loss turned on.
+            return (_search_meta("no_match", cartridge=state["cartridge_name"],
+                                 searched=n_searched, returned=0, ms=elapsed_ms,
+                                 mode=search_mode)
+                    + f"No relevant matches for '{query}' (searched {n_searched} memories, {elapsed_ms:.0f}ms)")
 
         kw_label = f"+kw" if keywords else ""
         split_label = "+sqlite" if state.get("is_split_cart") else ""
@@ -7933,11 +8108,31 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
         hidden_note = (f", {hidden_hits} hidden by this seat" if hidden_hits else "")
         header = (f"Search [{mode_label}]: {len(results)} results from "
                   f"'{state['cartridge_name']}'{hidden_note} ({elapsed_ms:.0f}ms)\n")
-        return header + "\n\n".join(results) + proposal_note
+        # ⚠ The prose header still says "N results". That number is NOT the
+        #   coverage count and never was; `searched` in the meta line is. Both
+        #   are emitted so the ambiguity is resolved rather than renamed.
+        # ⭐ `hidden` rides along even on success: a caller that gets 3 results
+        #   and 9 hidden is in a different situation from one that gets 3 of 3.
+        _extra = {}
+        if hidden_hits:
+            _extra["hidden"] = int(hidden_hits)
+            _extra["seat"] = session_id
+        if proposal_note:
+            _extra["open_proposals"] = True
+        return (_search_meta("ok", cartridge=state["cartridge_name"],
+                             searched=n_searched, returned=len(results),
+                             ms=elapsed_ms, mode=search_mode,
+                             results=structured, extra=_extra or None)
+                + header + "\n\n".join(results) + proposal_note)
 
     except Exception as e:
         log.error(f"Search error: {e}")
-        return f"Search error: {e}"
+        # ⛔ An exception is NOT "no results". Without this a caller cannot tell
+        #   a thrown search from an empty one -- the same failure mode as an
+        #   unnoticed mount error, which is what cost 223 memories on 9-08.
+        return (_search_meta("error", cartridge=state.get("cartridge_name"),
+                             searched=0, note=str(e))
+                + f"Search error: {e}")
     finally:
         # S7: release the slot on EVERY exit — success, error, or an early return
         # from one of the branches above. A slot leaked on the error path would
@@ -9169,14 +9364,29 @@ def multi_search(query: str, top_k: int = 10, scope: str = "all",
             )
     except SearchBusy as e:
         log.warning("multi_search rejected (no slot)")
-        return str(e)
+        return (_search_meta("busy", op="multi_search", searched=0, note=str(e))
+                + str(e))
     except ValueError as e:
-        return f"multi_search error: {e}"
+        return (_search_meta("error", op="multi_search", searched=0, note=str(e))
+                + f"multi_search error: {e}")
     except Exception as e:
-        return f"multi_search error: {e}"
+        return (_search_meta("error", op="multi_search", searched=0, note=str(e))
+                + f"multi_search error: {e}")
 
     if result.get("error"):
-        return f"multi_search: {result['error']}"
+        return (_search_meta("error", op="multi_search", searched=0,
+                             note=str(result["error"]))
+                + f"multi_search: {result['error']}")
+
+    # ⛔⛔ UNIT BUG, FIXED HERE 2026-12-05. The no-match line below reads
+    #   "searched N carts", and `searched` in this protocol is MEMORIES, as it
+    #   is in memory_search. Reporting carts under the same word across two
+    #   tools would make the coverage line actively misleading -- "searched 3"
+    #   meaning three carts in one place and three memories in the other.
+    #   ⇒ `searched` = total_patterns. Cart count gets its own field.
+    n_searched = int(result.get("total_patterns") or 0)
+    n_carts = int(result.get("cart_count") or 0)
+    _mx = {"carts": n_carts, "scope": scope, "scope_mode": scope_mode}
 
     results = result["results"]
     if not results:
@@ -9187,9 +9397,11 @@ def multi_search(query: str, top_k: int = 10, scope: str = "all",
         if _ask is not None:
             tail = "\n\n" + _carriage_score(_ask, [], _resolve_session_id(session_id), surface)
         return (
-            f"No relevant matches for '{query}' "
-            f"(searched {result['cart_count']} carts, "
-            f"{result['total_patterns']} patterns, {result['elapsed_ms']}ms, "
+            _search_meta("no_match", op="multi_search", searched=n_searched,
+                         returned=0, ms=result.get("elapsed_ms", 0), extra=_mx)
+            + f"No relevant matches for '{query}' "
+            f"(searched {n_carts} carts, "
+            f"{n_searched} patterns, {result['elapsed_ms']}ms, "
             f"scope_mode={scope_mode})" + tail + _carriage_note
         )
 
@@ -9232,7 +9444,21 @@ def multi_search(query: str, top_k: int = 10, scope: str = "all",
         lines.append(_carriage_score(_ask, results, _resolve_session_id(session_id), surface))
     if _carriage_note:
         lines.append(_carriage_note.strip())
-    return "\n\n".join(lines)
+
+    # ⭐ Built from `results` (the flat list), never from the grouped display
+    #   above, so the index is identical in every scope_mode. ⚠ The display
+    #   groups for readability; if the index grouped too, a consumer would get
+    #   a different answer per mode for the same query.
+    structured = [{"id": r.get("local_addr"),
+                   "score": round(float(r["score"]), 4),
+                   "cart": r.get("cart_id"),
+                   **({"role": r["role"]} if r.get("role") else {})}
+                  for r in results if r.get("score", 0) >= 0.1]
+    return (_search_meta("ok", op="multi_search", searched=n_searched,
+                         returned=len(structured),
+                         ms=result.get("elapsed_ms", 0),
+                         results=structured, extra=_mx)
+            + "\n\n".join(lines))
 
 
 # =============================================================================
@@ -9526,19 +9752,35 @@ def membox_search(cart_id: str, query: str, top_k: int = 10,
         agent_id: Optional — who's reading (for audit logging in Phase 4)
     """
     if len(query) > MAX_QUERY_LENGTH:
-        return f"Query too long ({len(query)} chars). Max is {MAX_QUERY_LENGTH}."
+        return (_search_meta("bad_query", op="membox_search", cartridge=cart_id,
+                             searched=0,
+                             note=f"query {len(query)} chars, max {MAX_QUERY_LENGTH}")
+                + f"Query too long ({len(query)} chars). Max is {MAX_QUERY_LENGTH}.")
     log.info(f"membox_search(cart_id={cart_id}, query={query[:60]!r})")
 
     try:
         result = _mb.search(cart_id, query, top_k=top_k, agent_id=agent_id or None)
     except ValueError as e:
-        return f"membox_search error: {e}"
+        # The usual ValueError here is "Cart is not Membox-mounted" -- a
+        # did-not-look, not a failure to find. searched=0 says so.
+        return (_search_meta("not_mounted", op="membox_search", cartridge=cart_id,
+                             searched=0, note=str(e))
+                + f"membox_search error: {e}")
     except Exception as e:
-        return f"membox_search failed: {e}"
+        return (_search_meta("error", op="membox_search", cartridge=cart_id,
+                             searched=0, note=str(e))
+                + f"membox_search failed: {e}")
+
+    # membox.search delegates to multi_cart.search scoped to one cart, so the
+    # same coverage field is available. Verified 2026-12-05, not assumed.
+    n_searched = int(result.get("total_patterns") or 0)
 
     results = result.get("results", [])
     if not results:
-        return f"No results for '{query}' in '{cart_id}' ({result.get('elapsed_ms', '?')}ms)"
+        return (_search_meta("no_match", op="membox_search", cartridge=cart_id,
+                             searched=n_searched, returned=0,
+                             ms=result.get("elapsed_ms", 0))
+                + f"No results for '{query}' in '{cart_id}' ({result.get('elapsed_ms', '?')}ms)")
 
     lines = [f"membox_search '{cart_id}': {len(results)} results in {result.get('elapsed_ms', '?')}ms\n"]
     for rank, r in enumerate(results, 1):
@@ -9550,7 +9792,28 @@ def membox_search(cart_id: str, query: str, top_k: int = 10,
             written = membox_meta.get("written_at", "")
             attrib = f"  [agent={membox_meta['agent_id']} @ {written[:19]}]"
         lines.append(f"#{rank} [#{r['local_addr']}] [{r['score']:.3f}]{attrib} {r['text'][:300]}")
-    return "\n\n".join(lines)
+
+    # ⭐ Membox rows carry WHO WROTE the memory, so the index does too. That is
+    #   the one place this format exceeds Dennis's (id, score, cartridge):
+    #   attribution is already on the row, and a consumer forced to re-read the
+    #   prose to recover it would be parsing something we had just assembled.
+    structured = []
+    for r in results:
+        if r.get("score", 0) < 0.1:
+            continue
+        row = {"id": r.get("local_addr"),
+               "score": round(float(r["score"]), 4),
+               "cart": cart_id}
+        mm = r.get("membox_meta") or {}
+        if isinstance(mm, dict) and mm.get("agent_id"):
+            row["agent"] = mm["agent_id"]
+            if mm.get("written_at"):
+                row["written_at"] = str(mm["written_at"])[:19]
+        structured.append(row)
+    return (_search_meta("ok", op="membox_search", cartridge=cart_id,
+                         searched=n_searched, returned=len(structured),
+                         ms=result.get("elapsed_ms", 0), results=structured)
+            + "\n\n".join(lines))
 
 
 @mcp.tool()

@@ -17,9 +17,36 @@ mount_cartridge(name) → mount it
 memory_search(query)  → search the mounted cart
 ```
 
-⛔ **Search before mounting returns nothing useful.** If a search comes back empty, call
-`get_status` before concluding the store is empty — an unmounted cart and an empty cart look
-identical from the outside.
+⭐ **Every search reply opens with a coverage line, and you should read it before the prose.**
+It is a single machine-readable line, always first:
+
+```text
+MEMBOT-META {"v":1,"op":"search","status":"ok","looked":true,"cartridge":"brain",
+             "searched":4213,"returned":3,"ms":41,"results":[{"id":912,"score":0.73}]}
+```
+
+⇒ ⛔ **`status` tells you whether the store was consulted at all**, which an empty answer never
+could. This used to be the single worst ambiguity in the tool: *an unmounted cart and an empty
+cart looked identical from the outside*, and the old advice was to call `get_status` yourself
+and guess. **You no longer have to.**
+
+| `status` | `looked` | means |
+| --- | --- | --- |
+| `ok` | true | searched, and returned results |
+| `no_match` | true | **searched and genuinely found nothing** — the query is the problem |
+| `no_visible_match` | true | matches existed but **your seat has hidden them**; see `seat_hidden()` |
+| `not_mounted` | ⛔ false | **nothing was searched.** Mount, then retry |
+| `empty_cart` | ⛔ false | mounted, but it holds no embeddings or sign bits |
+| `bad_query` | ⛔ false | refused before searching |
+| `busy` | ⛔ false | no search slot free. ⭐ **Retry — this one is temporary** |
+| `error` | ⛔ false | it threw; `note` carries the reason |
+
+⭐ **`searched` is how many memories were actually scanned.** `0` means none were.
+⚠ **`null` means "looked, but the backend cannot say how many" — it is NOT zero**, and the
+difference matters: zero is a claim, null is an absence of one.
+
+ⓘ The prose beneath the line is unchanged, so nothing that parses the old text breaks. The
+coverage line is the index; the text is the payload.
 
 ⚠ **The server is read-only unless it was started with `--writable`.** `memory_store` and
 `save_cartridge` will refuse. Notes are a separate path and are usually available.
