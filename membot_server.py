@@ -2335,18 +2335,63 @@ async def rest_store(request: Request) -> JSONResponse:
         return JSONResponse({"status": "error", "error": str(e)}, status_code=500, headers=_cors_headers())
 
 
+def _coverage(search_status: str, cartridge=None, searched=0, returned=0) -> dict:
+    """The coverage fields, for the JSON surfaces. Mirrors `_search_meta`.
+
+    ⭐ WHY THE HTTP SURFACES GET FIELDS AND THE MCP TOOLS GET A PREFIX LINE: the
+      MCP tools return a string, so the only way in is a header the prose can
+      sit under. Here the reply is already JSON, so the same facts belong as
+      keys. Same vocabulary, same `SEARCH_STATUS` enum, two renderings.
+
+    ⛔⛔ AND WHY THIS DOES NOT TOUCH THE EXISTING `status` FIELD, which is the
+      uncomfortable part. `status` is in the API contract these endpoints were
+      written against, and callers switch on it today. Repurposing it would be
+      a silent breaking change to a live integration.
+      ⇒ So `search_status` is a NEW field and `status` keeps its old meaning.
+      ⚠ The honest consequence, stated rather than hidden: on a did-not-look,
+        the reply still carries `"status":"ok"` alongside
+        `"search_status":"not_mounted"` and `"looked":false`. That is a
+        compatibility wart, not a design. **`search_status` is the field to
+        trust**, and it is the one to tell consumers about.
+    """
+    return {
+        "search_status": search_status,
+        "looked": search_status not in SEARCH_DID_NOT_LOOK,
+        "cartridge": cartridge,
+        "searched": None if searched is None else int(searched),
+        "returned": int(returned),
+    }
+
+
 def _empty_search(envelope: str, error: str | None = None,
                   filter_matched: int | None = None,
-                  elapsed_ms: float = 0.0) -> JSONResponse:
+                  elapsed_ms: float = 0.0,
+                  search_status: str = "no_match",
+                  cartridge: str | None = None,
+                  searched: int = 0) -> JSONResponse:
     """An empty result set in whichever envelope the caller asked for.
 
     ⛔ The early returns are the easiest place to leak the wrong shape, because they
     are the paths nobody exercises while building the happy one. A `/v1` caller that
     gets `{"results": []}` instead of `{"matches": []}` on "no cartridge mounted"
     sees a parse error rather than an empty answer, and will debug the wrong thing.
+
+    ⛔⛔ AND THE SAME TRAP ONE LEVEL UP, found 2026-12-05: every caller of this
+      function produced `{"status":"ok", ... "error":"No cartridge mounted"}`.
+      An empty answer and a refusal to look were the same object but for a
+      free-text field, on the surface an external contract is written against.
+      ⇒ That is exactly what Dennis reported on 12-03 -- "so 'no hit' can be
+        told apart from 'didn't look'" -- and it was worse here than on the MCP
+        side, because here it says "ok" in a field a machine reads.
+      ⇒ `search_status` now carries it. ⚠ DEFAULTS TO `no_match`, so a caller
+        that forgets to pass one claims it DID look; every did-not-look site
+        must name its status explicitly. The default is the safe direction only
+        because the three refusal sites are named below and tested.
     """
     body: dict = {"status": "ok"}
     body["matches" if envelope == "v1" else "results"] = []
+    body.update(_coverage(search_status, cartridge=cartridge,
+                          searched=searched, returned=0))
     if error:
         body["error"] = error
     if filter_matched is not None:
@@ -2639,12 +2684,21 @@ async def _search_impl(request: Request, envelope: str = "api") -> JSONResponse:
             )
 
         if state["cartridge_name"] is None:
-            return _empty_search(envelope, error="No cartridge mounted")
+            # DID NOT LOOK. The unnoticed-mount-failure case, and the reason
+            # this whole field exists: "on 9-08 an unnoticed mount failure
+            # lost 223 memories" -- Dennis Palatov, 2026-12-03.
+            return _empty_search(envelope, error="No cartridge mounted",
+                                 search_status="not_mounted", searched=0)
 
         has_emb = state.get("has_embeddings", True) and state["embeddings"] is not None and len(state["embeddings"]) > 0
         has_ham = state["binary_corpus"] is not None
         if not has_emb and not has_ham:
-            return _empty_search(envelope, error="Cart carries neither embeddings nor sign bits")
+            # DID NOT LOOK. Mounted but unsearchable -- naming the cartridge
+            # separates "wrong cart mounted" from "no cart mounted".
+            return _empty_search(envelope,
+                                 error="Cart carries neither embeddings nor sign bits",
+                                 search_status="empty_cart",
+                                 cartridge=state["cartridge_name"], searched=0)
 
         t0 = time.time()
 
@@ -2727,7 +2781,12 @@ async def _search_impl(request: Request, envelope: str = "api") -> JSONResponse:
             if not allowed_indices:
                 elapsed_ms = (time.time() - t0) * 1000
                 _log_activity(session_id, "search+filter", f"'{query[:40]}' -> 0 (filter eliminated all)", elapsed_ms)
-                return _empty_search(envelope, filter_matched=0, elapsed_ms=elapsed_ms)
+                # WE DID LOOK: the corpus was scanned and the filter then
+                # eliminated everything. no_match, with the real count.
+                return _empty_search(envelope, filter_matched=0, elapsed_ms=elapsed_ms,
+                                     search_status="no_match",
+                                     cartridge=state["cartridge_name"],
+                                     searched=len(state["texts"]))
             # Vectorized mask: excluded indices get -inf, included keep score
             allowed_mask = np.zeros(len(scores), dtype=bool)
             for idx in allowed_indices:
@@ -2902,6 +2961,12 @@ async def _search_impl(request: Request, envelope: str = "api") -> JSONResponse:
             if data.get("customer_id"):
                 v1["customer_id"] = data.get("customer_id")
                 v1["customer_scoping"] = "single-tenant deployment; recorded, not enforced"
+            # Coverage, on the success path too. A caller that gets 3 matches
+            # still needs to know 3 OF HOW MANY -- "searched" is the denominator
+            # the result is meaningless without, and it was never reported here.
+            v1.update(_coverage("ok", cartridge=state["cartridge_name"],
+                                searched=len(state["texts"]),
+                                returned=len(v1.get("matches") or [])))
             return JSONResponse(v1, headers=_cors_headers())
 
         resp = {
@@ -2923,10 +2988,18 @@ async def _search_impl(request: Request, envelope: str = "api") -> JSONResponse:
         }
         if filter_matched is not None:
             resp["filter_matched"] = filter_matched
+        resp.update(_coverage("ok", cartridge=state["cartridge_name"],
+                              searched=len(state["texts"]),
+                              returned=len(results)))
         return JSONResponse(resp, headers=_cors_headers())
     except Exception as e:
         log.error(f"REST /api/search error: {e}")
-        return JSONResponse({"status": "error", "error": str(e)}, status_code=500, headers=_cors_headers())
+        # An exception is not an empty result. Without search_status a thrown
+        # search and a genuinely empty one are the same object to a caller that
+        # only reads the result list.
+        body = {"status": "error", "error": str(e)}
+        body.update(_coverage("error", searched=0))
+        return JSONResponse(body, status_code=500, headers=_cors_headers())
 
 
 # ---------------------------------------------------------------------------

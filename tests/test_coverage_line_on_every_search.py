@@ -260,5 +260,74 @@ class TestRestBridgeStopsFailingOpen(unittest.TestCase):
                     status in ("ok", "no_match", "no_visible_match"), expected)
 
 
+class TestHttpSurfacesCarryCoverageToo(unittest.TestCase):
+    """The /api and /v1 routes do NOT go through memory_search.
+
+    Found 2026-12-05 by testing the live server rather than trusting the edit:
+    the MCP tools had the coverage line and `/api/search` did not, because both
+    HTTP routes funnel into `_search_impl`, a separate implementation. Dennis's
+    ask was "a coverage line with EVERY search"; three tools out of five
+    surfaces is not every.
+
+    And the worse half: `_empty_search` returned {"status":"ok", ...,
+    "error":"No cartridge mounted"} -- a refusal to look, reported as ok in a
+    field a machine reads, on the surface an external contract is written
+    against.
+    """
+
+    def test_17_coverage_helper_mirrors_the_meta_vocabulary(self):
+        """Two renderings, one vocabulary. If these drift, a consumer that
+        learns one surface cannot read the other."""
+        c = mb._coverage("not_mounted", cartridge=None, searched=0, returned=0)
+        self.assertEqual(c["search_status"], "not_mounted")
+        self.assertIs(c["looked"], False)
+        self.assertEqual(c["searched"], 0)
+        for status in mb.SEARCH_STATUS:
+            with self.subTest(status=status):
+                self.assertEqual(mb._coverage(status)["looked"],
+                                 status not in mb.SEARCH_DID_NOT_LOOK)
+
+    def test_18_empty_search_marks_a_refusal_as_not_looked(self):
+        """The bug this closes: status ok on a did-not-look."""
+        import json as _json
+        r = mb._empty_search("v1", error="No cartridge mounted",
+                             search_status="not_mounted", searched=0)
+        body = _json.loads(bytes(r.body).decode("utf-8"))
+        self.assertEqual(body["search_status"], "not_mounted")
+        self.assertIs(body["looked"], False)
+        self.assertEqual(body["matches"], [])
+        # The v1 envelope keeps its shape: matches, not results.
+        self.assertNotIn("results", body)
+        # And the compatibility wart is asserted rather than hidden, so nobody
+        # "fixes" it by accident and breaks the contract.
+        self.assertEqual(body["status"], "ok")
+
+    def test_19_api_envelope_keeps_results_not_matches(self):
+        import json as _json
+        body = _json.loads(bytes(mb._empty_search("api",
+                                                  search_status="no_match",
+                                                  cartridge="brain",
+                                                  searched=4213).body).decode("utf-8"))
+        self.assertIn("results", body)
+        self.assertNotIn("matches", body)
+        self.assertIs(body["looked"], True)
+        self.assertEqual(body["searched"], 4213)
+
+    def test_20_CONTROL_the_two_refusals_are_distinguishable_over_http(self):
+        """The whole point, on the JSON surface: these two used to be the same
+        object apart from a free-text error string."""
+        import json as _json
+        did_not_look = _json.loads(bytes(mb._empty_search(
+            "v1", error="No cartridge mounted",
+            search_status="not_mounted", searched=0).body).decode("utf-8"))
+        looked_empty = _json.loads(bytes(mb._empty_search(
+            "v1", search_status="no_match", cartridge="brain",
+            searched=4213, elapsed_ms=12.0).body).decode("utf-8"))
+        self.assertNotEqual(did_not_look["search_status"],
+                            looked_empty["search_status"])
+        self.assertNotEqual(did_not_look["looked"], looked_empty["looked"])
+        self.assertEqual(did_not_look["matches"], looked_empty["matches"])  # both empty
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
