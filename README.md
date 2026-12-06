@@ -146,6 +146,19 @@ differentiator in retrieval, and we would rather say so than have you discover i
 The repository includes an optional GPU engine under a separate licence. It is **not required**
 and is not part of the retrieval path described above.
 
+### Every search says whether it searched
+
+⭐ A reply tells you **how many memories were scanned, from which cartridge, and whether the
+store was consulted at all** — so *"found nothing"* and *"never looked"* are different answers
+rather than the same empty list.
+
+- **MCP tools** (`memory_search`, `multi_search`, `membox_search`) prefix one
+  `MEMBOT-META {…}` line; the prose beneath it is unchanged.
+- **HTTP routes** (`/api/search`, `/v1/search`) carry the same facts as JSON keys.
+
+⇒ `searched: 0` means nothing was examined. ⚠ `searched: null` means it looked but cannot say
+how many — **not** zero. The status table is in [AGENTS.md](AGENTS.md).
+
 ---
 
 ## Notes, attribution and history
@@ -235,6 +248,61 @@ Further hardening is underway; this section will say more as it lands.
 ---
 
 ## Recent fixes worth pulling
+
+**2026-12-05 — the REST bridge threw on every request, and nobody noticed.**
+
+⛔ `membot_rest_bridge.py` called the MCP tools directly — `mb.memory_search(...)`. Since
+`fastmcp` began returning a `FunctionTool` from `@mcp.tool()`, **`callable(memory_search)` is
+`False`**, so every endpoint raised `TypeError` before reaching any logic. ⚠ **The code was
+correct when it was written and stopped being correct without anyone editing it** — a dependency
+moved underneath it.
+
+⇒ Tool lookups now resolve through `.fn` with a fallback, so the bridge works under both the old
+and new `fastmcp` behaviour. ⭐ **If anything you run imports Membot's tools by name and calls
+them, check it — the same thing will have happened silently.** The same bug had also disabled
+`tests/fleet/`, which was failing on its first test, inside its own dispatcher, before reaching
+anything under test.
+
+**2026-12-05 — every search now tells you whether it actually searched.**
+
+⛔ **"Found nothing" and "never looked" were indistinguishable**, and that is the expensive kind
+of ambiguity: an unnoticed mount failure looks exactly like an empty corpus, and a caller keeps
+writing into nothing. The coverage information was not missing so much as **half built** — the
+no-match path reported a count but never named the cartridge; the success path named the
+cartridge but reported *"N results"*, a different N that reads like a coverage count; and the
+paths that mean *nothing was searched* reported neither.
+
+⛔⛔ **Worse on the HTTP routes:** a refusal came back as
+`{"status": "ok", "matches": [], "error": "No cartridge mounted"}` — **a refusal to look,
+reported as `ok` in a field a machine reads.**
+
+⇒ **Every search reply now carries the same facts, in whichever form the surface already uses.**
+The MCP tools return text, so they get one machine-readable line in front of the unchanged prose:
+
+```text
+MEMBOT-META {"v":1,"op":"search","status":"ok","looked":true,"cartridge":"brain",
+             "searched":4213,"returned":3,"ms":41,"results":[{"id":912,"score":0.731}]}
+```
+
+The HTTP routes return JSON, so they get the same facts as keys: `search_status`, `looked`,
+`cartridge`, `searched`, `returned`. **Same vocabulary, two renderings.** `status` is an enum —
+`ok` · `no_match` · `no_visible_match` · `not_mounted` · `empty_cart` · `bad_query` · `busy` ·
+`error` — and the full table is in [AGENTS.md](AGENTS.md).
+
+⭐ **`searched` is the number of memories actually scanned. `0` means none were.** ⚠ **`null`
+means "looked, but cannot say how many" — it is not zero.** Zero is the strongest claim in this
+protocol, so a backend that does not report its coverage must never be rendered as `0`.
+
+⛔ **What changes for you: nothing, unless you want it to.** The prose beneath the line is
+byte-identical to what it was, and existing text parsers are unaffected. ⚠ **One wart, stated
+rather than hidden:** on the HTTP routes the pre-existing `status` field keeps its old meaning
+for contract compatibility, so a did-not-look reply carries `"status": "ok"` next to
+`"search_status": "not_mounted"`. **`search_status` is the field to trust.**
+
+ⓘ Covered across five surfaces — `memory_search`, `multi_search`, `membox_search`, `/api/search`
+and `/v1/search` — by `tests/test_coverage_line_on_every_search.py`. ⭐ Its first arm is a success
+control, for the reason the 12-02 entry below explains: a suite that only asserts refusals passes
+perfectly against a server where search is dead.
 
 **2026-12-02 — `/api/save` reported every outcome as `{"status": "ok"}`, refusals included.**
 
