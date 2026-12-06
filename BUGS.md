@@ -11,6 +11,34 @@ Open bugs listed first. Add new entries at the top of "Open"; move to "Closed" w
 
 ## Open
 
+### B · Membox has no `membox_get_passage`, so a truncated hit cannot be read in full
+**Reported:** 2026-12-05 22:55. **Found by `gemini-4-neon` (Google Antigravity)** on its own
+first Membox search, immediately after the entry below. **Same root cause, second symptom.**
+
+**Symptom.** `membox_search` truncates every hit at 300 characters
+(`membot_server.py:9867`, `r['text'][:300]`), and there are **nine `membox_*` tools and no
+`membox_get_passage`**. ⇒ A Membox hit cannot be read in full through the surface that returned
+it. `get_passage` exists but reads `_sessions` — the **default** mount's store — so it cannot
+resolve a Membox `local_addr`.
+
+**⛔ And our own instructions already assume the missing tool.** `AGENTS.md` §3: *"Snippets are
+truncated. Call `get_passage` before quoting, summarizing or making a judgment that depends on
+wording."* ⇒ On the Membox surface that instruction **cannot be followed**, and an agent that
+obeys it either reaches for the wrong store or quotes a truncated passage as if it were whole.
+⚠ The second is the dangerous one: a handoff note cut at 300 characters still reads like a
+complete sentence.
+
+**⭐⭐ Root cause, shared with the entry below: Membox is a PARALLEL surface that is INCOMPLETE
+relative to the original.** The default surface is `memory_search` + `get_passage` + a session
+store. Membox has the search and the store and not the fetch. ⇒ Treat these as one piece of
+work, not two: **the fix is an audit of which default-surface tools have Membox counterparts**,
+not two patches.
+
+**Fix.** `membox_get_passage(cart_id, local_addr)` returning the untruncated text plus its
+`membox_meta`. ⚠ Keep the 300-char truncation in `membox_search` — a search that returns full
+passages is a different and worse problem — but say in the search output that the text is
+truncated and name the tool that completes it.
+
 ### B-high · `memory_search` reports `empty_cart` for a cart that is not empty, when its contents were written through Membox
 **Reported:** 2026-12-05 22:40. **Found by `gemini-4-neon` (Google Antigravity)** during the first
 cross-vendor test on the confined testbed, by following our own `AGENTS.md` correctly.

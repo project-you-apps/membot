@@ -246,7 +246,12 @@ class TestRestBridgeStopsFailingOpen(unittest.TestCase):
         """Mirrors the bridge's rule: sniff for success, default to failure.
         If a status is added to the server and not here, this fails rather than
         quietly leaving the new state unclassified."""
+        # stale_mount is False although `looked` is True, and that is the one
+        # entry worth arguing about. no_match is a CORRECT empty answer;
+        # stale_mount is a POSSIBLY-WRONG one. A caller told `ok` would act on
+        # it rather than remounting.
         ok_for = {"ok": True, "no_match": True, "no_visible_match": True,
+                  "stale_mount": False,
                   "not_mounted": False, "empty_cart": False, "bad_query": False,
                   "busy": False, "error": False}
         self.assertEqual(set(ok_for), set(mb.SEARCH_STATUS),
@@ -326,6 +331,54 @@ class TestHttpSurfacesCarryCoverageToo(unittest.TestCase):
                             looked_empty["search_status"])
         self.assertNotEqual(did_not_look["looked"], looked_empty["looked"])
         self.assertEqual(did_not_look["matches"], looked_empty["matches"])  # both empty
+
+
+class TestStaleMountIsNotAnEmptyCart(unittest.TestCase):
+    """A view behind the file must not claim the cart is empty.
+
+    Found 2026-12-05 by gemini-4-neon on the first cross-vendor test: a Membox
+    imprint had written to the cart, and memory_search on the default mount
+    answered `empty_cart` -- a DID-NOT-LOOK status -- for a cart that was not
+    empty. The status was accurate about the MOUNT and wrong about the CART.
+    """
+
+    def test_21_stale_mount_is_NOT_a_did_not_look(self):
+        """The placement IS the fix. If someone adds it to SEARCH_DID_NOT_LOOK
+        the bug comes back wearing a new name."""
+        self.assertIn("stale_mount", mb.SEARCH_STATUS)
+        self.assertNotIn("stale_mount", mb.SEARCH_DID_NOT_LOOK)
+        m = meta_of(mb._search_meta("stale_mount", cartridge="brain", searched=0))
+        self.assertIs(m["looked"], True)
+
+    def test_22_it_carries_what_the_caller_needs_to_act(self):
+        """A status that says 'something is wrong' without saying how far
+        behind, or who moved it, is a shrug with a field name."""
+        m = meta_of(mb._search_meta(
+            "stale_mount", cartridge="brain", searched=0, note="behind by 1 save",
+            extra={"stale": {"behind": 1, "current": 2, "loaded": 1,
+                             "out_of_band": False, "updated_by": "membox"}}))
+        self.assertEqual(m["stale"]["behind"], 1)
+        self.assertEqual(m["stale"]["current"], 2)
+        self.assertEqual(m["stale"]["loaded"], 1)
+        self.assertIn("behind", m["note"])
+
+    def test_23_CONTROL_a_genuinely_empty_current_cart_still_says_empty_cart(self):
+        """The control. Without it this change could have replaced one wrong
+        answer with another -- reporting stale_mount for every empty cart,
+        which would be just as misleading in the other direction."""
+        m = meta_of(mb._search_meta("empty_cart", cartridge="brain", searched=0))
+        self.assertEqual(m["status"], "empty_cart")
+        self.assertIs(m["looked"], False)
+        self.assertIn("empty_cart", mb.SEARCH_DID_NOT_LOOK)
+
+    def test_24_check_stale_is_the_same_machinery_the_save_guard_uses(self):
+        """Chosen over 'is a Membox mount open' because generation catches ANY
+        out-of-band write, and because the server already consults it to refuse
+        a stale SAVE. The read path simply never asked."""
+        import cart_generation as cg
+        self.assertTrue(hasattr(cg, "check_stale"))
+        self.assertTrue(hasattr(cg, "assert_writable"))
+        self.assertTrue(hasattr(cg, "describe_stale"))
 
 
 if __name__ == "__main__":

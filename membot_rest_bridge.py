@@ -114,6 +114,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
             # SNIFF FOR SUCCESS, DEFAULT EVERYTHING ELSE TO FAILURE. no_match
             # and no_visible_match ARE ok: the search ran and the honest answer
             # was nothing. That is the distinction this whole change is for.
+            #
+            # stale_mount is NOT ok, and the line between it and no_match is
+            # the one worth stating: no_match is a CORRECT empty answer, while
+            # stale_mount is a POSSIBLY-WRONG one, because the view is behind
+            # the file on disk. A caller told `ok` would act on the result
+            # instead of remounting -- which is the same fail-open this
+            # endpoint was fixed for earlier today.
             meta = _parse_search_meta(result)
             status = meta.get('status') if meta else None
             self._json({'ok': status in ('ok', 'no_match', 'no_visible_match'),

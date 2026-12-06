@@ -7772,12 +7772,31 @@ SEARCH_STATUS = (
     "ok",                # searched, and returned at least one visible result
     "no_match",          # searched, and nothing cleared the threshold
     "no_visible_match",  # searched, hits EXISTED, all hidden by this seat
+    "stale_mount",       # LOOKED, at a view the file has moved on from
     "not_mounted",       # DID NOT LOOK - no cartridge on this session
     "empty_cart",        # DID NOT LOOK - no embeddings and no sign bits
     "bad_query",         # DID NOT LOOK - refused before any search
     "busy",              # DID NOT LOOK - no search slot free (SearchBusy)
     "error",             # looked and threw; `note` carries the exception text
 )
+
+# ⭐⭐ `stale_mount` IS DELIBERATELY NOT IN SEARCH_DID_NOT_LOOK BELOW, and that
+#   placement is the whole content of the fix. We DID look -- at a view the
+#   file has since moved past. ⇒ The honest message is "remount, your view is
+#   behind", not "there is nothing here".
+#
+# ⛔ FOUND 2026-12-05 by gemini-4-neon on the first cross-vendor test: a Membox
+#   imprint had written to the cart, and `memory_search` on the default mount
+#   answered `empty_cart` -- a DID-NOT-LOOK status -- for a cart that was not
+#   empty. The status was accurate about the MOUNT and wrong about the CART,
+#   which is the expensive way to be wrong: a reader concludes the memory is
+#   empty and re-derives what is already there.
+#
+# ⭐ WHY GENERATION AND NOT "is a Membox mount open": generation catches ANY
+#   out-of-band write -- another process, a sync, a rebuild, a second seat --
+#   not just the one case that exposed it. ⚠ And the machinery already exists:
+#   `cart_generation.assert_writable` is what refuses a stale SAVE. The server
+#   already knew; the read path simply never asked.
 
 # ⭐ The three that mean the corpus was never consulted. Kept as a set so a
 #   caller can ask the question directly instead of re-deriving the list, and
@@ -7880,6 +7899,40 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
 
     has_embeddings = state.get("has_embeddings", True) and state["embeddings"] is not None and len(state["embeddings"]) > 0
     has_hamming = state["binary_corpus"] is not None
+
+    # ⛔⛔ STALENESS IS CHECKED BEFORE EMPTINESS, AND THE ORDER IS THE FIX.
+    #   A mount that loaded an empty cart which has SINCE been written looks
+    #   exactly like an empty cart from inside this process. That is how
+    #   `empty_cart` came to be reported for a cart holding a handoff note.
+    #   ⇒ Ask the FILE, not the mount. `check_stale` is a pure read and its own
+    #     docstring says it is safe to call on every request.
+    # ⚠ It is a WARNING, not a refusal. The caller still gets whatever the view
+    #   holds; refusing would turn a reporting bug into an availability one.
+    _stale = None
+    if state.get("cartridge_path"):
+        try:
+            import cart_generation as _cg
+            _st = _cg.check_stale(state["cartridge_path"], state.get("cart_generation", 0))
+            if _st.get("stale"):
+                _stale = _st
+        except Exception as e:                       # noqa: BLE001
+            log.warning("staleness check failed, continuing: %s", e)
+
+    if _stale is not None and not has_embeddings and not has_hamming:
+        # The case that exposed this: the view is empty AND behind the file.
+        # ⛔ Reporting `empty_cart` here is a claim about the CART, and it is
+        #   false. `stale_mount` is a claim about the MOUNT, it is true, and it
+        #   tells the caller what to do about it.
+        import cart_generation as _cg2
+        _why = _cg2.describe_stale(_stale)
+        return (_search_meta("stale_mount", cartridge=state["cartridge_name"],
+                             searched=0, note=_why,
+                             extra={"stale": {k: _stale.get(k) for k in
+                                              ("behind", "current", "loaded",
+                                               "out_of_band", "updated_by")}})
+                + f"This view of '{state['cartridge_name']}' is behind the file on disk. {_why}\n"
+                  f"The cartridge is NOT necessarily empty. Remount it, or read through the "
+                  f"surface that wrote it -- membox_search for a cart written via Membox.")
 
     if not has_embeddings and not has_hamming:
         # ⚠ Mounted but unsearchable. Naming the cartridge here separates
