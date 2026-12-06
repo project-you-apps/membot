@@ -8,9 +8,8 @@ WHY THIS EXISTS, in the words of the person who asked for it
      search ('searched N memories in cartridge X') so 'no hit' can be told
      apart from 'didn't look', and mount failures as errors rather than text."
 
-and the cost of its absence, also his:
-
-    "on 9-08 an unnoticed mount failure lost 223 memories."
+and the cost of its absence: an unnoticed mount failure can lose a whole
+session's writes, because every one of them reports success.
 
 WHAT WAS ACTUALLY WRONG, measured 2026-12-05: the coverage line was not
 missing, it was HALF BUILT. The no-match paths reported a count but never named
@@ -130,7 +129,7 @@ class TestCoverageLineShape(unittest.TestCase):
     def test_5_searched_None_is_null_not_zero(self):
         """0 is the strongest claim in this protocol: nothing was examined.
         A backend that does not report coverage must not be rendered as 0, or
-        it asserts the 9-08 failure condition by accident."""
+        it asserts the lost-writes condition by accident."""
         m = meta_of(mb._search_meta("ok", cartridge="b", searched=None, returned=1))
         self.assertIsNone(m["searched"], "unknown coverage must be null, never 0")
         self.assertEqual(meta_of(mb._search_meta("not_mounted", searched=0))["searched"], 0)

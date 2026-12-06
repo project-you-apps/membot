@@ -2685,8 +2685,8 @@ async def _search_impl(request: Request, envelope: str = "api") -> JSONResponse:
 
         if state["cartridge_name"] is None:
             # DID NOT LOOK. The unnoticed-mount-failure case, and the reason
-            # this whole field exists: "on 9-08 an unnoticed mount failure
-            # lost 223 memories" -- Dennis Palatov, 2026-12-03.
+            # this whole field exists: an unnoticed mount failure can lose a
+            # whole session's writes, because every one of them succeeds.
             return _empty_search(envelope, error="No cartridge mounted",
                                  search_status="not_mounted", searched=0)
 
@@ -7725,9 +7725,9 @@ def seat_hot_stack(top_k: int = 8, session_id: str = "") -> str:
 #    search ('searched N memories in cartridge X') so 'no hit' can be told
 #    apart from 'didn't look', and mount failures as errors rather than text."
 #
-# ⛔ AND THE COST OF NOT HAVING IT, also his: "on 9-08 an unnoticed mount
-#    failure lost 223 memories." A caller could not tell an empty answer from an
-#    absent one, so it kept writing into nothing.
+# ⛔ AND THE COST OF NOT HAVING IT: an unnoticed mount failure can lose a whole
+#    session's writes. A caller cannot tell an empty answer from an absent one,
+#    so it keeps writing into nothing and every write reports success.
 #
 # ⭐ WHAT WAS ACTUALLY WRONG, measured 2026-12-05. The coverage line was not
 #   missing, it was HALF BUILT, which is worse:
@@ -7750,8 +7750,8 @@ def seat_hot_stack(top_k: int = 8, session_id: str = "") -> str:
 # ⚠ THE PROSE BELOW THE LINE IS UNCHANGED, ON PURPOSE. The header is the
 #   structured INDEX; the existing text is the PAYLOAD. Nothing that reads the
 #   text today has to change, which is why this ships without a migration --
-#   and it must ship that way, because Dennis runs his own fork across six
-#   machines and the only thing we control is whether pulling is safe.
+#   and it must ship that way: downstream users run their own forks, and the
+#   only thing we control is whether pulling is safe.
 #
 # ⛔⛔ TWO CONSTRAINTS THAT ARE NOT STYLE, both measured against real consumers:
 #   1. NO BRACKETED BARE DECIMAL may appear in this line. The fleet suite counts
@@ -7796,7 +7796,7 @@ def _search_meta(status, op="search", cartridge=None, searched=0, returned=0,
     ⛔⛔ WHICH IS WHY `searched=None` IS ALLOWED AND MEANS "LOOKED, COUNT
       UNKNOWN". 0 carries the strongest claim in this protocol -- nothing was
       examined -- so a backend that does not report its coverage must never be
-      rendered as 0. That would assert the 9-08 failure condition by accident,
+      rendered as 0. That would assert the lost-writes condition by accident,
       in the very field built to detect it. ⇒ null instead: 0 did not look,
       null looked but cannot say, N looked at N.
     """
@@ -8144,7 +8144,7 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
                           f"seat_hide(indices, unhide=True) to restore. "
                           f"(searched {n_searched} memories, {elapsed_ms:.0f}ms)")
             # ⭐ no_match, NOT not_mounted: we looked at n_searched and found
-            #   nothing. This is the distinction the 9-08 loss turned on.
+            #   nothing. This is the distinction a silent data loss turns on.
             return (_search_meta("no_match", cartridge=state["cartridge_name"],
                                  searched=n_searched, returned=0, ms=elapsed_ms,
                                  mode=search_mode)
@@ -8202,7 +8202,7 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
         log.error(f"Search error: {e}")
         # ⛔ An exception is NOT "no results". Without this a caller cannot tell
         #   a thrown search from an empty one -- the same failure mode as an
-        #   unnoticed mount error, which is what cost 223 memories on 9-08.
+        #   unnoticed mount error, which is how a session's writes go nowhere.
         return (_search_meta("error", cartridge=state.get("cartridge_name"),
                              searched=0, note=str(e))
                 + f"Search error: {e}")
