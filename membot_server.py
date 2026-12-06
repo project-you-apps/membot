@@ -30,6 +30,7 @@ Tools:
   memory_search    — Semantic search across mounted cartridge
   memory_store     — Store new text into current cartridge
   save_cartridge   — Persist current cartridge to disk
+  rescue_unsaved   — Copy unsaved work to a new cart when a save is refused
   unmount          — Free memory and unload cartridge
   get_status       — Server diagnostics
 
@@ -2155,6 +2156,60 @@ def _hippo_padded(raw, n_passages: int):
     pad = np.zeros((n_passages - have, _HIPPO_SIZE), dtype=np.uint8)
     log.info(f"[HIPPO] padding {have} rows to {n_passages} with {len(pad)} empty row(s)")
     return np.vstack([np.asarray(raw, dtype=np.uint8), pad])
+
+
+def _ppm_reconciled(ppm, n_passages: int):
+    """Per-pattern meta matched to the passage count, or None.
+
+    ⭐ The same shape as `_hippo_padded` above, and for the same reason: these
+    records are POSITIONAL, captured or extended as passages are added, and a
+    mismatch is an inconsistency in the session rather than a reason to throw
+    the whole array away.
+
+    ⛔ WHY THIS EXISTS AT ALL. `save_as_npz` REFUSES a length mismatch
+    ("indexed positionally and must match"), which is correct for an ordinary
+    save -- a wrong `source_file` or `locator.page` on a passage is worse than
+    none, and `/v1/search` reads both from here. ⚠ But it made the RESCUE path
+    refuse too, and a rescue is the last chance to keep work that exists
+    nowhere else. Found 2026-12-06 by arm 9 of tests/test_rescue_unsaved.py,
+    which appends a passage the way a half-finished store would.
+
+    ⇒ Short: pad the tail with records marked unknown. The records that exist
+      stay at their own indices, so nothing is misattributed, and the new ones
+      say plainly that their provenance was not recorded.
+    ⇒ Longer: return None. Passages were removed, positions no longer
+      correspond, and truncating would guess which records to keep.
+    """
+    if ppm is None:
+        return None
+    try:
+        have = len(ppm)
+    except TypeError:
+        return None
+    if have == n_passages:
+        return ppm
+    if have > n_passages:
+        log.warning(f"[PPM] {have} records for {n_passages} passages — passages were "
+                    f"removed; dropping rather than guessing which records match")
+        return None
+    filler = [{
+        "v": 1,
+        "content_type": "document",
+        # ⚠ Named so it is findable later. A passage whose provenance was never
+        #   recorded must not be indistinguishable from one sourced from a file.
+        "source": "unrecorded",
+        "source_path": "",
+        "page": None,
+        "chunk": 0,
+        "chunks": 1,
+        "tags": [],
+        "created_at": time.time(),
+        "tombstone": False,
+        "owner": "",
+        "description": "provenance not recorded — padded to match passage count",
+    } for _ in range(n_passages - have)]
+    log.info(f"[PPM] padding {have} records to {n_passages}")
+    return np.array(list(ppm) + filler, dtype=object)
 
 
 _CART_VERSIONS = ("mcp-v3", "mcp-v4")
@@ -7939,18 +7994,26 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
                 #   ⚠ The first version of this message said "Remount it", so a
                 #     status built to prevent a WRONG CONCLUSION was handing out
                 #     advice that could cause DATA LOSS.
-                # ⚠⚠ AND THE CORNER NEITHER OF US NAMED FIRST: stale + unsaved
-                #   is genuinely stuck. The save is REFUSED because the view is
-                #   stale, and the remount DISCARDS the unsaved work. There is
-                #   no clean action, so this says so instead of inventing one.
+                # ⚠⚠ THE CORNER NEITHER OF US NAMED FIRST: stale + unsaved was
+                #   genuinely stuck. The save is REFUSED because the view is
+                #   stale, and the remount DISCARDS the unsaved work.
+                # ⭐ Closed 2026-12-06 on Andy's instruction -- `rescue_unsaved`
+                #   writes the in-memory view to a new stamped cart, touching
+                #   neither the original file nor this session, which makes both
+                #   of the above safe to do afterwards. ⇒ This message names it
+                #   rather than describing a dead end, but it still does not
+                #   promise a MERGE, because there isn't one.
                 + f"This view of '{state['cartridge_name']}' is behind the file on disk. {_why}\n"
                   f"The cartridge is NOT necessarily empty -- these results may just be "
                   f"incomplete.\n"
                   f"  - To see the newer content: read through the surface that wrote it "
                   f"(membox_search for a cart written via Membox), or remount.\n"
                   f"  - WARNING: remounting reloads from disk and DISCARDS anything stored in "
-                  f"this session that has not been saved. If you have unsaved writes, copy them "
-                  f"out first -- a save will also be refused while this view is stale.")
+                  f"this session that has not been saved, and a save back over this cart will "
+                  f"be refused while the view is stale.\n"
+                  f"  - If you have unsaved writes, call rescue_unsaved() FIRST. It copies "
+                  f"them to a new cart and then both of the above are safe. With no "
+                  f"arguments it only previews; nothing is written until confirm=True.")
 
     if not has_embeddings and not has_hamming:
         # ⚠ Mounted but unsearchable. Naming the cartridge here separates
@@ -9147,9 +9210,18 @@ def save_cartridge(name: str = "", session_id: str = "") -> str:
             _cart_generation.assert_writable(
                 save_path, state.get("cart_generation", 0), seat=session_id)
         except _cart_generation.StaleCartError as e:
+            # ⛔ THIS USED TO END AT "then reapply them", and that was advice a
+            #   person could follow and an agent could not: the remount is what
+            #   destroys the changes being reapplied, and nothing had copied
+            #   them anywhere first. `rescue_unsaved` is the missing step.
             return (f"SAVE REFUSED — {e}\n"
-                    f"Nothing was written. Your in-memory changes are intact; remount "
-                    f"to pick up generation {e.status['current']}, then reapply them.")
+                    f"Nothing was written and your in-memory changes are intact.\n"
+                    f"  - To keep them: rescue_unsaved() copies this view to a new "
+                    f"stamped cart without touching this one. Do that BEFORE remounting "
+                    f"-- the remount is what would discard them.\n"
+                    f"  - Then remount to pick up generation {e.status['current']}.\n"
+                    f"  - Or save under a different name, which is a copy and is not "
+                    f"refused; note that it also repoints this session at the new file.")
 
     try:
         # ⭐ Pass everything the mount carried. Before 2026-11-19 this call passed
@@ -9221,6 +9293,304 @@ def save_cartridge(name: str = "", session_id: str = "") -> str:
         return f"Save error: {e}"
 
 
+# =============================================================================
+# RESCUE — the clean action for "stale mount holding unsaved work"
+# =============================================================================
+# ⭐⭐ THE CORNER THIS CLOSES, asked for by Andy Grossberg, 2026-12-06:
+#   "Can we create a clean action to take care of that edge case? Save the
+#    unsaved work somewhere temporary and inform the user/agent their mount is
+#    stale but they have work and they should either approve the temp save or
+#    load a fresh cart."
+#
+# ⛔ WHY IT WAS STUCK. Two doors out, and both of them lose the work:
+#   - `save_cartridge` back over the mounted path is REFUSED while the view is
+#     stale (`cart_generation.assert_writable`), and that refusal is correct: a
+#     silent stale write costs whatever the other seat deleted.
+#   - `mount_cartridge` assigns `state["texts"]` unconditionally. There is no
+#     unsaved-changes guard anywhere in it, so a remount DISCARDS the work.
+#   ⇒ So "remount to pick up the new generation, then reapply your changes" is
+#     an action only if a person can retype them. For an agent that stored
+#     fifty passages it is not an action at all.
+#
+# ⭐ THE ESCAPE WAS ALREADY HALF PRESENT, AND UNNAMED. The staleness guard fires
+#   only when `save_path == state["cartridge_path"]`, so "save under a new name"
+#   was never refused. ⚠ But a successful save also rebinds
+#   `state["cartridge_path"]` and bumps the NEW file's generation -- so the
+#   session stops being stale by changing what it is stale AGAINST. That
+#   launders the conflict instead of recording it. Hence a separate function
+#   rather than a flag on save.
+#
+# ⇒ A rescue does four things `save_cartridge` must not:
+#   1. writes to a new stamped path, never the mounted one;
+#   2. leaves `cartridge_path`, `cart_generation` and `modified` ALONE -- the
+#      work is still unsaved with respect to the original, and clearing
+#      `modified` would make unmount's warning vanish and `get_status` lie;
+#   3. READS THE FILE BACK before it says the work is safe. `save_manifest`
+#      computes over the in-memory arrays, so it attests the ARRAYS, not the
+#      FILE -- which is exactly how the save that silently dropped four arrays
+#      passed its own integrity check (see `save_as_npz`);
+#   4. refuses until asked twice, and caps how many rescues one cart accrues.
+#
+# ⚠ WHAT IT DOES NOT DO: merge. Nothing here reconciles this session's work with
+#   whatever the other writer saved. It makes both halves openable at once and
+#   stops there, for the reason `assert_writable` gives for refusing rather than
+#   merging: make the conflict visible, lose nothing, let a human decide.
+
+RESCUE_SUFFIX = "-rescue-"
+
+# ⚠ A CEILING, NOT A SAFETY PROPERTY. A rescue is one call to ask for and a
+#   whole cart to store; an agent in a retry loop would fill the disk a full
+#   copy at a time. Andy's standing requirement for agent-facing cart creation,
+#   2026-12-05: "we're going to want to put user-controlled limits on it so we
+#   don't have agents running around building 400 carts in an afternoon."
+RESCUE_MAX_PER_CART = int(os.environ.get("MEMBOT_RESCUE_MAX_PER_CART", "5") or 5)
+
+
+def _rescue_siblings(save_dir: str, base: str) -> list[str]:
+    """Rescue cartridges already on disk for `base`, oldest first.
+
+    Sorted by NAME, which sorts by timestamp because the stamp is
+    `%Y%m%d-%H%M%S` -- fixed width, most significant first. ⚠ Not by mtime: a
+    copy or a sync rewrites mtime, and the question here is which rescue was
+    TAKEN last, not which file was touched last.
+    """
+    pre = f"{base}{RESCUE_SUFFIX}"
+    try:
+        names = [f[:-len(".cart.npz")] for f in os.listdir(save_dir)
+                 if f.startswith(pre) and f.endswith(".cart.npz")]
+    except OSError as e:                              # noqa: BLE001
+        log.warning("rescue: could not list %s: %s", save_dir, e)
+        return []
+    return sorted(names)
+
+
+@mcp.tool()
+def rescue_unsaved(session_id: str = "", confirm: bool = False) -> str:
+    """Copy this session's unsaved work out to a new, stamped cartridge.
+
+    The clean action for the one corner that had none: the mounted view is
+    behind the file on disk, so saving back over it is refused, and remounting
+    would discard whatever this session stored. This writes the in-memory view
+    to a NEW cart, so both onward moves become safe.
+
+    Call it with no arguments first: that is a preview and writes nothing.
+
+    ⚠ A rescue preserves; it does not merge, and it does not clear the
+      staleness. Afterwards this session is still behind the original and still
+      marked modified, deliberately.
+
+    Args:
+        session_id: Session identifier (uses default session if empty)
+        confirm: Actually write the file. Without it this is a no-op preview.
+    """
+    session_id = _resolve_session_id(session_id)
+    state = _get_session(session_id)
+    log.info(f"rescue_unsaved(session={session_id}, confirm={confirm})")
+
+    if state["cartridge_name"] is None:
+        return ("Nothing mounted, so there is nothing to rescue.\n"
+                "A rescue copies out the view this session is HOLDING. It is not a "
+                "way to recover a cart that has already been unmounted -- an unmount "
+                "frees the arrays, and nothing in this process keeps a copy.")
+
+    if not state["modified"]:
+        # ⭐ THE CONTROL CASE, and it is reported as plainly as the action is.
+        #   A rescue that always finds something to write would be
+        #   indistinguishable from one that never looks.
+        return (f"No unsaved changes in this session's view of "
+                f"'{state['cartridge_name']}' -- nothing to rescue, nothing written.\n"
+                f"A remount is safe: there is no in-memory work for it to discard.")
+
+    n = len(state["texts"])
+
+    # Staleness here is NEWS, not a gate. A rescue is legitimate whether or not
+    # the view is stale, because `unmount` discards unsaved work too -- but it
+    # changes which advice is right, so it is measured rather than assumed.
+    _st = None
+    if HAS_OVERLAYS and state.get("cartridge_path"):
+        try:
+            _st = _cart_generation.check_stale(
+                state["cartridge_path"], state.get("cart_generation", 0))
+        except Exception as e:                        # noqa: BLE001
+            log.warning("rescue: staleness check failed, continuing: %s", e)
+
+    is_stale = bool(_st and _st.get("stale"))
+    if is_stale:
+        stale_line = f"  View is STALE: {_cart_generation.describe_stale(_st)}\n"
+    elif _st is not None:
+        stale_line = "  View is CURRENT with the file on disk.\n"
+    else:
+        stale_line = ("  Staleness UNKNOWN (no generation sidecar for this mount) -- "
+                      "treat a remount as destructive.\n")
+
+    save_dir = os.path.join(BASE_DIR, "cartridges")
+    try:
+        base = sanitize_name(state["cartridge_name"])
+    except ValueError as e:
+        return (f"Cannot build a rescue name from '{state['cartridge_name']}': {e}\n"
+                f"Nothing was written. Use save_cartridge with an explicit, valid name.")
+
+    siblings = _rescue_siblings(save_dir, base)
+    if len(siblings) >= RESCUE_MAX_PER_CART:
+        return (f"RESCUE CAP REACHED -- '{base}' already has {len(siblings)} rescue "
+                f"cartridges and the cap is {RESCUE_MAX_PER_CART} "
+                f"(raise it with MEMBOT_RESCUE_MAX_PER_CART).\n"
+                f"Nothing was written, and your in-memory work is untouched. "
+                f"WARNING: do not remount -- that would discard it.\n"
+                f"Existing rescues, oldest first:\n"
+                + "\n".join(f"  {s}" for s in siblings)
+                + f"\nMount the newest to check whether this work is already in it, or "
+                  f"delete the ones you have reconciled, then call this again.")
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    rescue_name = f"{base}{RESCUE_SUFFIX}{stamp}"
+    rescue_path = os.path.join(save_dir, f"{rescue_name}.cart.npz")
+
+    if not confirm:
+        if is_stale:
+            advice = ("A save back over the original will be REFUSED while this view is "
+                      "stale, and a remount would DISCARD these changes. A rescue is the "
+                      "right move: it makes both of those safe to do afterwards.")
+        elif _st is not None:
+            advice = ("NOTE: this view is current, so an ordinary save_cartridge() will "
+                      "be ACCEPTED and is the simpler action -- rescue exists for when a "
+                      "save is refused. Pass confirm=True anyway if what you want is a "
+                      "checkpoint that leaves the original alone.")
+        else:
+            advice = ("Staleness could not be measured for this mount, so whether a save "
+                      "would be accepted is unknown. A rescue is safe either way: it "
+                      "never writes to the mounted file.")
+        return (f"RESCUE PREVIEW -- nothing has been written.\n"
+                f"  Source: this session's view of '{state['cartridge_name']}', "
+                f"{n} memories, with unsaved changes\n"
+                f"{stale_line}"
+                f"  Would write: {rescue_path}\n"
+                f"  Rescues already held for this cart: {len(siblings)} of "
+                f"{RESCUE_MAX_PER_CART}\n"
+                f"  The original file is not touched, and this session stays mounted "
+                f"where it is.\n"
+                f"\n{advice}\n"
+                f"To go ahead: rescue_unsaved(confirm=True)")
+
+    # ⚠ `> 0`, not `>= 0`. Same convention as save_cartridge and
+    #   multi_cart._persist_cart: two modules disagreeing about the zero case
+    #   makes every Hamming score silently incomparable between carts.
+    _sign_bits = None
+    if state.get("embeddings") is not None and len(state["embeddings"]) > 0:
+        _sign_bits = np.packbits((state["embeddings"] > 0).astype(np.uint8), axis=1)
+
+    # ⭐⭐ TWO TIERS, AND THE ORDER IS THE POINT.
+    #   Tier 1 passes everything the mount carried, for the reason `save_as_npz`
+    #   spells out: a caller that forgets an array loses it quietly, and the
+    #   regenerated manifest then attests the damage. Dropping `hippocampus`
+    #   would take the tombstone flags with it.
+    #   ⛔ But tier 1 can REFUSE. `save_as_npz` rejects a positional-metadata
+    #     length mismatch, which is right for an ordinary save and wrong here:
+    #     a rescue is the last copy of work that exists nowhere else, so it must
+    #     never answer an inconsistent session with "nothing was written". Tier 2
+    #     keeps the passages and embeddings -- the irreplaceable part -- and says
+    #     out loud what it had to leave behind.
+    #   ⇒ Found 2026-12-06 by arm 9 of tests/test_rescue_unsaved.py, which
+    #     appends a passage the way a half-finished store would.
+    _degraded = []
+    manifest = None
+    _attempts = (
+        ("full", dict(
+            hippocampus=_hippo_padded(state.get("hippocampus_raw"), n),
+            pattern0=state.get("pattern0"),
+            per_pattern_meta=_ppm_reconciled(state.get("per_pattern_meta"), n),
+            sign_bits=_sign_bits,
+            version=_cart_version_for_save(state.get("cart_version")),
+        )),
+        ("passages-only", dict(
+            sign_bits=_sign_bits,
+            version=_cart_version_for_save(state.get("cart_version")),
+        )),
+    )
+    for tier, kwargs in _attempts:
+        try:
+            save_as_npz(rescue_path, state["embeddings"], state["texts"], **kwargs)
+            manifest = save_manifest(rescue_path, state["embeddings"], n,
+                                     texts=state["texts"])
+            if tier != "full":
+                _degraded.append(
+                    "hippocampus (episodic links AND tombstone flags), pattern0 and "
+                    "per_pattern_meta (source file and page locators) were NOT written")
+            break
+        except Exception as e:                        # noqa: BLE001
+            log.error("rescue write FAILED at tier %s for %s: %s", tier, rescue_path, e)
+            _degraded.append(f"full-fidelity write refused: {e}")
+            # ⛔ Never leave a half-written cart behind: it would be listed, and
+            #   it would look like the work is on disk.
+            try:
+                if os.path.exists(rescue_path):
+                    os.unlink(rescue_path)
+            except OSError as rm_err:                 # noqa: BLE001
+                log.error("rescue: could not remove partial file %s: %s",
+                          rescue_path, rm_err)
+
+    if manifest is None:
+        return (f"RESCUE FAILED -- both the full and the passages-only write failed. "
+                f"Reasons, in order: {'; '.join(_degraded)}\n"
+                f"Your in-memory work is untouched and the original was not written. "
+                f"WARNING: do not remount or unmount -- either would discard it.")
+
+    # ⭐⭐ READ THE FILE BACK. The manifest above was computed over the arrays in
+    #   RAM, so on its own it attests the arrays and not the file. "Your work is
+    #   safe" is a claim about a file, so it has to be made by opening one.
+    try:
+        import cart_io as _cio_rescue
+        _back = _cio_rescue.load_cartridge_safe(rescue_path)
+        n_back = len(_back.get("texts") or [])
+        _emb_back = _back.get("embeddings")
+        shape_back = tuple(getattr(_emb_back, "shape", ())) if _emb_back is not None else None
+    except Exception as e:                            # noqa: BLE001
+        log.error("rescue wrote %s but it did not read back: %s", rescue_path, e)
+        return (f"RESCUE UNVERIFIED -- the file was written to {rescue_path}, but it "
+                f"could not be read back: {e}\n"
+                f"Treat the work as STILL ONLY IN MEMORY. Do not remount or unmount.")
+
+    if n_back != n:
+        log.error("rescue count mismatch for %s: wrote %d, read back %d",
+                  rescue_path, n, n_back)
+        return (f"RESCUE UNVERIFIED -- wrote {n} memories to {rescue_path} but read "
+                f"back {n_back}.\n"
+                f"Treat the work as STILL ONLY IN MEMORY. Do not remount or unmount.")
+
+    size_mb = os.path.getsize(rescue_path) / (1024 * 1024)
+    _log_activity(session_id, "rescue", rescue_name)
+    log.info("rescue wrote %s (%d memories, verified on readback)", rescue_path, n_back)
+
+    # ⭐ A PARTIAL RESCUE MUST NOT READ AS A CLEAN ONE. The whole value of this
+    #   reply is that someone can act on it, and "RESCUED" alone would let a
+    #   caller delete the session believing nothing was lost.
+    degraded_block = ""
+    if _degraded:
+        degraded_block = ("INCOMPLETE -- the passages and embeddings are safe, but: "
+                          + "; ".join(_degraded)
+                          + ".\nThe rescued cart is searchable. What it has lost is "
+                            "provenance and episodic structure, so check it before "
+                            "treating it as a replacement for the original.\n")
+
+    return (
+        degraded_block
+        + f"RESCUED to '{rescue_name}' -- {n_back} memories, {size_mb:.1f} MB, "
+        f"fingerprint={manifest['fingerprint']}, confirmed by reading the file back "
+        f"(embeddings {shape_back}).\n"
+        f"Nothing else changed: '{state['cartridge_name']}' is still mounted, still "
+        f"marked as having unsaved changes, and its file on disk was not written.\n"
+        f"Both onward actions are now safe:\n"
+        f"  - remount '{state['cartridge_name']}' to pick up the newer content. That "
+        f"still discards the in-memory copy, which is now fine -- it is in the rescue "
+        f"cart.\n"
+        f"  - or mount '{rescue_name}' and carry on from the rescued view instead.\n"
+        f"To see both at once: multi_mount them and multi_search.\n"
+        f"WARNING: nothing merges these for you. The rescue holds THIS session's work; "
+        f"the original holds whatever the other writer saved. Deciding what the cart "
+        f"should finally contain is a human call."
+    )
+
+
 @mcp.tool()
 def unmount(session_id: str = "") -> str:
     """Unmount the current cartridge and free memory.
@@ -9238,7 +9608,15 @@ def unmount(session_id: str = "") -> str:
     name = state["cartridge_name"]
     warning = ""
     if state["modified"]:
-        warning = " WARNING: Unsaved changes were discarded."
+        # ⚠ PAST TENSE, AND THAT IS THE PROBLEM WITH IT. By the time anyone
+        #   reads this the arrays are already gone, so the sentence is a receipt
+        #   for a loss rather than a chance to avoid one. ⇒ `rescue_unsaved`
+        #   exists now, but it has to be called BEFORE this; whether unmount
+        #   should refuse, or auto-rescue, is a behaviour change on a shipped
+        #   tool and is logged in BUGS.md rather than decided here.
+        warning = (" WARNING: unsaved changes were discarded. To avoid this, call "
+                   "rescue_unsaved(confirm=True) before unmounting -- it copies the "
+                   "view to a new stamped cart.")
 
     # Release the shared payload BEFORE clearing the fields below, so the pool can
     # evict when this was the last holder. Clearing first would orphan the reference.
