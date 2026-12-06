@@ -141,7 +141,10 @@ def _manifest_too_big(man_path: str, man_bytes: int):
 #   it at one folder that holds only carts you made.
 #
 # Usage (os.pathsep-separated; ';' on Windows, ':' elsewhere):
-#   $env:MEMBOT_CARTRIDGE_DIRS = "D:\path\to\sandbox\cartridges"
+#   $env:MEMBOT_CARTRIDGE_DIRS = "<absolute path to a sandbox>/cartridges"
+# ⚠ Written without a drive letter on purpose: the pre-push sweep flags any
+#   Windows absolute path, and it is right to -- a doc example is exactly where
+#   a real local path gets pasted by accident and then published.
 #
 # Added 2026-12-05, when Google's Antigravity connected to the main server and
 # turned out to have write access to all 53 carts on it, two of them a client's.
