@@ -32,9 +32,9 @@
 #          NOTHING IS WRONG. ⚠ Do not delete the line: the commit is immutable,
 #          the decision still stands, and this line is the only record that it
 #          was ever made -- the "already published" section covers file content,
-#          not commit messages. Written down 2026-12-05, after an adjudication
-#          from a fortnight earlier was reported as matching nothing for exactly
-#          this reason and very nearly got deleted.
+#          not commit messages. Found 2026-12-05, Andy Grossberg's call to write
+#          it down, after a 12-01 adjudication reported as matching nothing for
+#          exactly this reason.
 #
 # ============================================================================
 # WHY THE ID AND NOT THE TEXT
@@ -49,8 +49,8 @@
 # the finding.
 #
 # ⚠ BUT THE OPACITY HAS A COST, AND THE REASON FIELD IS WHERE YOU PAY IT.
-# The objection, from someone reading a dangling id: "I would need to see the
-# line to know if it moved." That is right. An id is a hash of content, so the
+# Andy Grossberg, 2026-12-05, on reading a dangling id: "I would need to see the
+# line to know if it moved." He is right. An id is a hash of content, so the
 # moment the content changes the id resolves to nothing -- and that is precisely
 # the moment you need to know what it pointed at.
 #
