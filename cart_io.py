@@ -123,13 +123,42 @@ def _manifest_too_big(man_path: str, man_bytes: int):
 
 # Directories searched when resolving a cartridge by bare name. `is_trusted_directory`
 # gates loading to these, so a pickle cannot be loaded from an arbitrary path.
-CARTRIDGE_DIRS = [
-    os.path.join(BASE_DIR, "cartridges"),
-    os.path.join(BASE_DIR, "data"),
-    os.path.join(BASE_DIR, "..", "vector-benchmark-demo", "cuda", "webgpu", "cartridges"),
-    os.path.join(BASE_DIR, "..", "vector-benchmark-demo", "cuda", "cartridges"),
-    os.path.join(BASE_DIR, "..", "vector-benchmark-demo", "cuda", "self_contained_cart_test"),
-]
+#
+# ⭐ MEMBOT_CARTRIDGE_DIRS REPLACES THIS LIST, it does not extend it. That is the
+#   whole point: it exists so one Membot instance can be confined to one folder.
+#   ⛔ An "extend" would look like scoping and provide none -- the default
+#     directories would still be reachable and `list_cartridges` would still
+#     show every cart on the machine.
+#
+# ⭐⭐ AND IT NARROWS THE TRUST BOUNDARY FOR FREE, which is the reason to do it
+#   here rather than filter at the tool layer: `is_trusted_directory` gates
+#   LOADING against exactly this list, so a confined instance cannot be talked
+#   into opening a cart outside its folder -- not by a crafted name, not by a
+#   relative path, not by an agent that read the tool docs and got creative.
+#
+# ⚠ THE CONVERSE IS ALSO TRUE AND IS THE HAZARD: whatever you put here becomes
+#   trusted. Pointing it at a broad directory WIDENS what may be loaded. Point
+#   it at one folder that holds only carts you made.
+#
+# Usage (os.pathsep-separated; ';' on Windows, ':' elsewhere):
+#   $env:MEMBOT_CARTRIDGE_DIRS = "D:\path\to\sandbox\cartridges"
+#
+# Added 2026-12-05, when Google's Antigravity connected to the main server and
+# turned out to have write access to all 53 carts on it, two of them a client's.
+# The fix for that is not a rule asking it politely; it is an instance that
+# cannot see them.
+_ENV_CART_DIRS = os.environ.get("MEMBOT_CARTRIDGE_DIRS", "").strip()
+if _ENV_CART_DIRS:
+    CARTRIDGE_DIRS = [os.path.abspath(p.strip())
+                      for p in _ENV_CART_DIRS.split(os.pathsep) if p.strip()]
+else:
+    CARTRIDGE_DIRS = [
+        os.path.join(BASE_DIR, "cartridges"),
+        os.path.join(BASE_DIR, "data"),
+        os.path.join(BASE_DIR, "..", "vector-benchmark-demo", "cuda", "webgpu", "cartridges"),
+        os.path.join(BASE_DIR, "..", "vector-benchmark-demo", "cuda", "cartridges"),
+        os.path.join(BASE_DIR, "..", "vector-benchmark-demo", "cuda", "self_contained_cart_test"),
+    ]
 
 _HIPPO_FORMAT = '<I B B I I I I H I B B 34s'
 
