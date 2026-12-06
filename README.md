@@ -293,9 +293,29 @@ refuse outright, which is wrong for the one write that is a last copy. The reply
 ⚠ **There is a cap:** 5 rescues per cartridge, `MEMBOT_RESCUE_MAX_PER_CART`. A rescue is one
 call to ask for and a whole cart to store, and an agent in a retry loop will ask repeatedly.
 
-⬜ **Still open, on purpose:** `unmount` and `mount_cartridge` still discard a dirty view, and
-`unmount` still reports it in the past tense. Making either refuse, or auto-rescue, changes the
-behaviour of a shipped tool, so it is logged in `BUGS.md` rather than decided quietly.
+⭐⭐ **And `unmount` and `mount_cartridge` now take the rescue for you.** Naming an action in a
+message still relies on the caller reading it, which is how the work was being lost. So both
+tools check for unsaved changes at the last moment the old view exists, copy it out, and prepend
+one line naming the cart it went to:
+
+```text
+NOTE: this session had unsaved changes, so they were copied to
+'brain-rescue-20261206-113012' (41 memories) before the remount. Mount that
+cart to get them back.
+Mounted 'brain': 38 memories, 768-dim, NPZ, integrity=[VERIFIED] ...
+```
+
+⚠ `unmount` used to append *"unsaved changes were discarded"* — **past tense**, after the arrays
+were already freed. A receipt, not a guard. That line is gone.
+
+⛔ **The auto-rescue never blocks.** If it fails, or hits the per-cart cap, the mount or unmount
+still does what it was asked and the reply says the work was lost and why. A mount that refused
+because its own courtesy backup failed would trade a data bug for an availability one, and that
+is not an improvement.
+
+ⓘ Nothing changes for a `read_only` mount (it cannot be dirty) or at startup (the session is
+new). And an explicit `rescue_unsaved(confirm=True)` is still worth calling when you know you
+want a checkpoint — it is intentional, and it names the cart in its own reply.
 
 **2026-12-05 — the REST bridge threw on every request, and nobody noticed.**
 

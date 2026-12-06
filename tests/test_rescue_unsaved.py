@@ -398,6 +398,130 @@ class RescueCase(unittest.TestCase):
                          "the fallback tier lost passages, which is the one thing "
                          "it exists to keep")
 
+    # -- the auto-rescue, 2026-12-06 ------------------------------------------
+    #
+    # ⭐⭐ Andy's ruling: mount_cartridge and unmount take a rescue BEFORE they
+    #   destroy a dirty view, rather than refusing. Refusing is the safest
+    #   behaviour and would break every caller that remounts over a dirty
+    #   session and succeeds today, including integrations outside this repo.
+    #   ⇒ These arms pin the three properties that make that safe: it happens,
+    #     it never blocks, and it does not fire when there is nothing to save.
+
+    def test_14_unmount_rescues_instead_of_reporting_the_loss(self):
+        """It used to append "unsaved changes were discarded" -- past tense,
+        after the arrays were freed. A receipt, not a guard."""
+        self.write_cart()
+        state = self.mount()
+        self.dirty(state, "must survive an unmount")
+
+        reply = tool("unmount")(session_id=self.sid)
+        self.assertIn("Unmounted", reply)
+        self.assertIn("copied to", reply, "the unmount did not report a rescue")
+        self.assertNotIn("were discarded", reply,
+                         "the old past-tense receipt is still being printed")
+
+        rescued = [f for f in self.rescues_on_disk() if f.endswith(".cart.npz")]
+        self.assertEqual(len(rescued), 1, f"expected one rescue cart, got {rescued}")
+        back = cart_io.load_cartridge_safe(os.path.join(self.carts, rescued[0]))
+        self.assertIn("must survive an unmount", back["texts"])
+
+    def test_15_remount_over_a_dirty_view_rescues_first(self):
+        """The case Dennis Palatov named: a remount reloads from disk and would
+        drop stores that have not been saved. The remount still happens -- it
+        just no longer costs the work."""
+        self.write_cart()
+        state = self.mount()
+        self.dirty(state, "must survive a remount")
+
+        reply = tool("mount_cartridge")(self.name, session_id=self.sid)
+        self.assertIn("copied to", reply, "the remount did not report a rescue")
+        self.assertIn("Mounted", reply, "the remount itself did not happen")
+        # ⭐ The note must come FIRST. A caller that reads one line should read
+        #   the one saying work was moved.
+        self.assertLess(reply.index("copied to"), reply.index("Mounted"),
+                        "the success line is printed ahead of the rescue note")
+
+        state = mb._get_session(self.sid)
+        self.assertEqual(len(state["texts"]), 4,
+                         "the remount did not actually reload from disk")
+        self.assertFalse(state["modified"])
+
+        rescued = [f for f in self.rescues_on_disk() if f.endswith(".cart.npz")]
+        back = cart_io.load_cartridge_safe(os.path.join(self.carts, rescued[0]))
+        self.assertIn("must survive a remount", back["texts"])
+
+    def test_16_CONTROL_a_clean_unmount_and_remount_write_nothing(self):
+        """THE CONTROL ON THE AUTO-RESCUE. Without it, a guard that ignored
+        `modified` and rescued on every mount and unmount would pass arms 14
+        and 15 perfectly."""
+        self.write_cart()
+        self.mount()
+        reply = tool("unmount")(session_id=self.sid)
+        self.assertNotIn("copied to", reply)
+        tool("mount_cartridge")(self.name, session_id=self.sid)
+        reply = tool("mount_cartridge")(self.name, session_id=self.sid)
+        self.assertNotIn("copied to", reply)
+        self.assertEqual(self.rescues_on_disk(), [],
+                         "rescued a clean view -- every mount would leave a cart")
+
+    def test_17_a_failed_auto_rescue_does_not_block_the_operation(self):
+        """⛔ THE ONE THAT KEEPS THIS FROM BEING A NEW FAILURE MODE. A mount
+        that refused because its own courtesy backup failed would trade a data
+        bug for an availability bug, which is not an improvement. The caller
+        still gets what it asked for, and the reply says the work was lost."""
+        self.write_cart()
+        state = self.mount()
+        self.dirty(state)
+
+        def always_fails(path, emb, texts, **kw):
+            raise OSError("synthetic disk failure")
+
+        real = mb.save_as_npz
+        mb.save_as_npz = always_fails
+        try:
+            reply = tool("unmount")(session_id=self.sid)
+        finally:
+            mb.save_as_npz = real
+
+        self.assertIn("Unmounted", reply, "a failed rescue blocked the unmount")
+        self.assertIn("DISCARDED", reply,
+                      "the loss was not reported when the rescue failed")
+        self.assertIn("synthetic disk failure", reply,
+                      "the reply does not say why the rescue failed")
+        self.assertEqual(mb._get_session(self.sid)["cartridge_name"], None,
+                         "the unmount did not complete")
+
+    def test_18_the_cap_does_not_block_an_unmount_either(self):
+        """At the ceiling the work genuinely cannot be saved. The unmount still
+        proceeds -- refusing would strand the session -- and the reply says
+        plainly that the work is gone and how to make room."""
+        self.write_cart()
+        state = self.mount()
+        self.dirty(state)
+        for i in range(mb.RESCUE_MAX_PER_CART):
+            open(os.path.join(
+                self.carts,
+                f"{self.name}{mb.RESCUE_SUFFIX}2026120{i}-000000.cart.npz"),
+                "wb").close()
+
+        reply = tool("unmount")(session_id=self.sid)
+        self.assertIn("Unmounted", reply)
+        self.assertIn("DISCARDED", reply)
+        self.assertIn("MEMBOT_RESCUE_MAX_PER_CART", reply)
+
+    def test_19_a_rescue_marker_does_not_survive_into_another_cartridge(self):
+        """The 'an earlier rescue is also on disk' note names a cart. If the
+        marker outlived a remount it would point at a cart holding a different
+        cartridge's work."""
+        self.write_cart()
+        state = self.mount()
+        self.dirty(state)
+        tool("rescue_unsaved")(session_id=self.sid, confirm=True)
+        self.assertIsNotNone(state.get("_rescue_last"))
+        tool("mount_cartridge")(self.name, session_id=self.sid)
+        self.assertIsNone(mb._get_session(self.sid).get("_rescue_last"),
+                          "the rescue marker survived a remount")
+
     def test_11_CONTROL_the_suite_can_fail(self):
         """Proves the fixture really mounts and really goes dirty, so a green
         run above means the arms ran rather than that the setup no-opped."""

@@ -6646,6 +6646,13 @@ def mount_cartridge(name: str, session_id: str = "", owner_id: str = "",
     log.info(f"mount_cartridge({name}, session={session_id}, "
              f"owner_id={owner_id[:8] if owner_id else 'none'}, read_only={read_only})")
 
+    # ⛔ INITIALISED HERE, NOT WHERE IT IS SET. The auto-rescue happens deep inside
+    #   the try block and the success line is built further down still; a name
+    #   bound only on the dirty path would raise NameError on the ordinary one.
+    #   ⚠ That exact mistake shipped in this file the day before (`n_searched`
+    #     defined inside `if not results:`), and a syntax check does not catch it.
+    _rescue_note = ""
+
     try:
         clean_name = sanitize_name(name)
     except ValueError as e:
@@ -6762,6 +6769,18 @@ def mount_cartridge(name: str, session_id: str = "", owner_id: str = "",
                 _shared_refs.pop(cart["path"], None)
                 return f"SECURITY: Cartridge '{cart['name']}' failed integrity check: {verify_msg}. Refusing to mount."
 
+        # ⛔⛔ THE LAST MOMENT THE OLD VIEW STILL EXISTS. Everything below
+        #   overwrites it, and until 2026-12-06 nothing checked whether it held
+        #   work that was never saved. ⇒ Take a copy first, on Andy's ruling:
+        #   auto-rescue and proceed, because refusing would break every caller
+        #   that remounts over a dirty session and succeeds today.
+        # ⚠ Placed AFTER the integrity check, so a cart that is going to be
+        #   refused does not cause a spurious rescue, and BEFORE the first
+        #   assignment, which is the only ordering that works.
+        # ⓘ The startup auto-mount path assigns these fields too, and needs no
+        #   guard: the session is new, so nothing can be dirty.
+        _rescue_note = _auto_rescue_note(state, session_id, "remount")
+
         _shared_register(state, session_id, cart["path"])
 
         state["embeddings"] = embeddings
@@ -6786,6 +6805,10 @@ def mount_cartridge(name: str, session_id: str = "", owner_id: str = "",
         state["pattern0"] = data.get("pattern0")
         state["cart_version"] = data.get("version")
         state["modified"] = False
+        # ⭐ A rescue belongs to the view it was taken from. Carrying the marker
+        #   past a remount would make the NEXT auto-rescue point at a cart holding
+        #   a different cartridge's work entirely.
+        state["_rescue_last"] = None
         # Set from the mount call, not from the artifact. A cart may be writable in
         # general and still be read-only to THIS consumer.
         state["mount_read_only"] = bool(read_only)
@@ -6907,8 +6930,11 @@ def mount_cartridge(name: str, session_id: str = "", owner_id: str = "",
 
         state["mount_count"] = state.get("mount_count", 0) + 1
         _log_activity(session_id, "mount", cart['name'], elapsed_ms)
+        # ⭐ The rescue note goes FIRST, ahead of the success line. A caller that
+        #   reads one line reads the one that says work was moved.
         result = (
-            f"Mounted '{cart['name']}': {n} memories, {dim}-dim, "
+            _rescue_note
+            + f"Mounted '{cart['name']}': {n} memories, {dim}-dim, "
             f"{data['format'].upper()}, integrity={verify_msg}{gpu_msg}{hippo_msg}. "
             f"Session: {session_id}"
         )
@@ -9364,6 +9390,199 @@ def _rescue_siblings(save_dir: str, base: str) -> list[str]:
     return sorted(names)
 
 
+def _rescue_write(state: dict, session_id: str) -> dict:
+    """Write this session's view to a new stamped cart. The mechanism, no prose.
+
+    Extracted from `rescue_unsaved` so `mount_cartridge` and `unmount` can take a
+    rescue BEFORE they destroy a dirty view, which is the whole point: a tool that
+    only warns relies on the caller reading the warning, and that is how the work
+    was being lost in the first place.
+
+    ⚠ The CALLER checks `state["modified"]`. This function writes whatever it is
+      handed, so that `rescue_unsaved(confirm=True)` can also be used as a
+      deliberate checkpoint on a clean view.
+
+    Returns a dict, never a message:
+      ok        -- the file exists and was read back successfully
+      name/path -- where it went (path is None when nothing was written)
+      n         -- passages confirmed in the FILE, not in RAM
+      degraded  -- what the write could not carry; empty on a full-fidelity write
+      error     -- why it failed, when ok is False
+      capped    -- True when the per-cart ceiling refused it; `siblings` lists them
+    """
+    out = {"ok": False, "name": None, "path": None, "n": 0, "degraded": [],
+           "error": None, "capped": False, "siblings": [], "manifest": None,
+           "size_mb": 0.0, "shape": None}
+
+    n = len(state["texts"])
+    save_dir = os.path.join(BASE_DIR, "cartridges")
+    try:
+        base = sanitize_name(state["cartridge_name"] or "")
+    except ValueError as e:
+        out["error"] = f"cannot build a rescue name from {state['cartridge_name']!r}: {e}"
+        return out
+
+    siblings = _rescue_siblings(save_dir, base)
+    out["siblings"] = siblings
+    if len(siblings) >= RESCUE_MAX_PER_CART:
+        out["capped"] = True
+        out["error"] = (f"'{base}' already holds {len(siblings)} rescue cartridges and "
+                        f"the cap is {RESCUE_MAX_PER_CART}")
+        return out
+
+    try:
+        os.makedirs(save_dir, exist_ok=True)
+    except OSError as e:                              # noqa: BLE001
+        out["error"] = f"cartridge directory is not writable: {e}"
+        return out
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    rescue_name = f"{base}{RESCUE_SUFFIX}{stamp}"
+    rescue_path = os.path.join(save_dir, f"{rescue_name}.cart.npz")
+    out["name"] = rescue_name
+
+    # ⚠ `> 0`, not `>= 0`. Same convention as save_cartridge and
+    #   multi_cart._persist_cart: two modules disagreeing about the zero case
+    #   makes every Hamming score silently incomparable between carts.
+    _sign_bits = None
+    if state.get("embeddings") is not None and len(state["embeddings"]) > 0:
+        _sign_bits = np.packbits((state["embeddings"] > 0).astype(np.uint8), axis=1)
+
+    # ⭐⭐ TWO TIERS, AND THE ORDER IS THE POINT.
+    #   Tier 1 passes everything the mount carried, for the reason `save_as_npz`
+    #   spells out: a caller that forgets an array loses it quietly, and the
+    #   regenerated manifest then attests the damage. Dropping `hippocampus`
+    #   would take the tombstone flags with it.
+    #   ⛔ But tier 1 can REFUSE. `save_as_npz` rejects a positional-metadata
+    #     length mismatch, which is right for an ordinary save and wrong here:
+    #     a rescue is the last copy of work that exists nowhere else, so it must
+    #     never answer an inconsistent session with "nothing was written". Tier 2
+    #     keeps the passages and embeddings -- the irreplaceable part -- and says
+    #     out loud what it had to leave behind.
+    #   ⇒ Found 2026-12-06 by arm 9 of tests/test_rescue_unsaved.py, which
+    #     appends a passage the way a half-finished store would.
+    manifest = None
+    _attempts = (
+        ("full", dict(
+            hippocampus=_hippo_padded(state.get("hippocampus_raw"), n),
+            pattern0=state.get("pattern0"),
+            per_pattern_meta=_ppm_reconciled(state.get("per_pattern_meta"), n),
+            sign_bits=_sign_bits,
+            version=_cart_version_for_save(state.get("cart_version")),
+        )),
+        ("passages-only", dict(
+            sign_bits=_sign_bits,
+            version=_cart_version_for_save(state.get("cart_version")),
+        )),
+    )
+    for tier, kwargs in _attempts:
+        try:
+            save_as_npz(rescue_path, state["embeddings"], state["texts"], **kwargs)
+            manifest = save_manifest(rescue_path, state["embeddings"], n,
+                                     texts=state["texts"])
+            if tier != "full":
+                out["degraded"].append(
+                    "hippocampus (episodic links AND tombstone flags), pattern0 and "
+                    "per_pattern_meta (source file and page locators) were NOT written")
+            break
+        except Exception as e:                        # noqa: BLE001
+            log.error("rescue write FAILED at tier %s for %s: %s", tier, rescue_path, e)
+            out["degraded"].append(f"full-fidelity write refused: {e}")
+            # ⛔ Never leave a half-written cart behind: it would be listed, and
+            #   it would look like the work is on disk.
+            try:
+                if os.path.exists(rescue_path):
+                    os.unlink(rescue_path)
+            except OSError as rm_err:                 # noqa: BLE001
+                log.error("rescue: could not remove partial file %s: %s",
+                          rescue_path, rm_err)
+
+    if manifest is None:
+        out["error"] = ("both the full and the passages-only write failed: "
+                        + "; ".join(out["degraded"]))
+        return out
+
+    # ⭐⭐ READ THE FILE BACK. The manifest above was computed over the arrays in
+    #   RAM, so on its own it attests the arrays and not the file. "Your work is
+    #   safe" is a claim about a file, so it has to be made by opening one.
+    try:
+        import cart_io as _cio_rescue
+        _back = _cio_rescue.load_cartridge_safe(rescue_path)
+        n_back = len(_back.get("texts") or [])
+        _emb_back = _back.get("embeddings")
+        out["shape"] = (tuple(getattr(_emb_back, "shape", ()))
+                        if _emb_back is not None else None)
+    except Exception as e:                            # noqa: BLE001
+        log.error("rescue wrote %s but it did not read back: %s", rescue_path, e)
+        out["path"] = rescue_path
+        out["error"] = f"written to {rescue_path} but it could not be read back: {e}"
+        return out
+
+    if n_back != n:
+        log.error("rescue count mismatch for %s: wrote %d, read back %d",
+                  rescue_path, n, n_back)
+        out["path"] = rescue_path
+        out["error"] = (f"wrote {n} memories to {rescue_path} but read back {n_back}")
+        return out
+
+    out["ok"] = True
+    out["path"] = rescue_path
+    out["n"] = n_back
+    out["manifest"] = manifest
+    out["size_mb"] = os.path.getsize(rescue_path) / (1024 * 1024)
+    # ⚠ REMEMBERED FOR THE MESSAGE, NOT AS A SKIP CONDITION. An explicit rescue
+    #   leaves `modified` set on purpose (the work is still unsaved against the
+    #   ORIGINAL), so a later unmount auto-rescues again and writes a second,
+    #   near-identical cart. ⇒ Deliberately not optimised away: the only cheap
+    #   test for "nothing changed since" is the passage count, and an in-place
+    #   edit -- a tombstone, a Pattern I update -- does not change it. A proxy
+    #   that can MISS a change would trade a wasted file for lost work, and the
+    #   conservative direction for a rescue is one copy too many. The note names
+    #   the earlier cart so two copies do not read as two different states.
+    state["_rescue_last"] = rescue_name
+    _log_activity(session_id, "rescue", rescue_name)
+    log.info("rescue wrote %s (%d memories, verified on readback)", rescue_path, n_back)
+    return out
+
+
+def _auto_rescue_note(state: dict, session_id: str, verb: str) -> str:
+    """Take a rescue before `verb` destroys a dirty view. One line for the reply.
+
+    ⭐⭐ ANDY'S RULING, 2026-12-06: auto-rescue and proceed, rather than refusing.
+      Refusing when dirty is the safest BEHAVIOUR and would break every existing
+      caller that remounts over a dirty session and succeeds today, including
+      integrations outside this repo. Auto-rescue breaks no return contract and
+      loses nothing; the per-cart cap bounds what it can cost.
+
+    ⛔ IT NEVER BLOCKS. If the rescue itself fails, the caller still gets what it
+      asked for and the line says the work was lost. A mount that refused because
+      its courtesy backup failed would be a new failure mode in place of an old
+      one, and an availability bug is not an improvement on a data one.
+
+    ⚠ Returns "" when there is nothing to rescue, which is the ordinary case.
+    """
+    if not state.get("modified") or state.get("cartridge_name") is None:
+        return ""
+    _earlier = state.get("_rescue_last")
+    r = _rescue_write(state, session_id)
+    if r["ok"]:
+        extra = (" INCOMPLETE: " + "; ".join(r["degraded"])) if r["degraded"] else ""
+        also = ""
+        if _earlier and _earlier != r["name"]:
+            also = (f" An earlier rescue from this session, '{_earlier}', is also on "
+                    f"disk; the two are copies of the same work at different moments, "
+                    f"not two different states.")
+        return (f"NOTE: this session had unsaved changes, so they were copied to "
+                f"'{r['name']}' ({r['n']} memories) before the {verb}. Mount that cart "
+                f"to get them back.{extra}{also}\n")
+    if r["capped"]:
+        return (f"WARNING: unsaved changes were DISCARDED by the {verb} and could not be "
+                f"rescued -- {r['error']}. Delete a rescue cart you have already "
+                f"reconciled to make room (see MEMBOT_RESCUE_MAX_PER_CART).\n")
+    return (f"WARNING: unsaved changes were DISCARDED by the {verb} and the automatic "
+            f"rescue FAILED -- {r['error']}. That work is gone.\n")
+
+
 @mcp.tool()
 def rescue_unsaved(session_id: str = "", confirm: bool = False) -> str:
     """Copy this session's unsaved work out to a new, stamped cartridge.
@@ -9442,11 +9661,14 @@ def rescue_unsaved(session_id: str = "", confirm: bool = False) -> str:
                 + f"\nMount the newest to check whether this work is already in it, or "
                   f"delete the ones you have reconciled, then call this again.")
 
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    rescue_name = f"{base}{RESCUE_SUFFIX}{stamp}"
-    rescue_path = os.path.join(save_dir, f"{rescue_name}.cart.npz")
-
     if not confirm:
+        # ⚠ The stamp is recomputed inside `_rescue_write`, so the preview names
+        #   the DIRECTORY and the shape of the name honestly and does not promise
+        #   a filename to the second. A preview that printed an exact path which
+        #   then differed would be worse than one that did not.
+        example = os.path.join(save_dir,
+                               f"{base}{RESCUE_SUFFIX}{time.strftime('%Y%m%d-%H%M%S')}"
+                               f".cart.npz")
         if is_stale:
             advice = ("A save back over the original will be REFUSED while this view is "
                       "stale, and a remount would DISCARD these changes. A rescue is the "
@@ -9464,7 +9686,7 @@ def rescue_unsaved(session_id: str = "", confirm: bool = False) -> str:
                 f"  Source: this session's view of '{state['cartridge_name']}', "
                 f"{n} memories, with unsaved changes\n"
                 f"{stale_line}"
-                f"  Would write: {rescue_path}\n"
+                f"  Would write a cart like: {example}\n"
                 f"  Rescues already held for this cart: {len(siblings)} of "
                 f"{RESCUE_MAX_PER_CART}\n"
                 f"  The original file is not touched, and this session stays mounted "
@@ -9472,111 +9694,37 @@ def rescue_unsaved(session_id: str = "", confirm: bool = False) -> str:
                 f"\n{advice}\n"
                 f"To go ahead: rescue_unsaved(confirm=True)")
 
-    # ⚠ `> 0`, not `>= 0`. Same convention as save_cartridge and
-    #   multi_cart._persist_cart: two modules disagreeing about the zero case
-    #   makes every Hamming score silently incomparable between carts.
-    _sign_bits = None
-    if state.get("embeddings") is not None and len(state["embeddings"]) > 0:
-        _sign_bits = np.packbits((state["embeddings"] > 0).astype(np.uint8), axis=1)
+    r = _rescue_write(state, session_id)
 
-    # ⭐⭐ TWO TIERS, AND THE ORDER IS THE POINT.
-    #   Tier 1 passes everything the mount carried, for the reason `save_as_npz`
-    #   spells out: a caller that forgets an array loses it quietly, and the
-    #   regenerated manifest then attests the damage. Dropping `hippocampus`
-    #   would take the tombstone flags with it.
-    #   ⛔ But tier 1 can REFUSE. `save_as_npz` rejects a positional-metadata
-    #     length mismatch, which is right for an ordinary save and wrong here:
-    #     a rescue is the last copy of work that exists nowhere else, so it must
-    #     never answer an inconsistent session with "nothing was written". Tier 2
-    #     keeps the passages and embeddings -- the irreplaceable part -- and says
-    #     out loud what it had to leave behind.
-    #   ⇒ Found 2026-12-06 by arm 9 of tests/test_rescue_unsaved.py, which
-    #     appends a passage the way a half-finished store would.
-    _degraded = []
-    manifest = None
-    _attempts = (
-        ("full", dict(
-            hippocampus=_hippo_padded(state.get("hippocampus_raw"), n),
-            pattern0=state.get("pattern0"),
-            per_pattern_meta=_ppm_reconciled(state.get("per_pattern_meta"), n),
-            sign_bits=_sign_bits,
-            version=_cart_version_for_save(state.get("cart_version")),
-        )),
-        ("passages-only", dict(
-            sign_bits=_sign_bits,
-            version=_cart_version_for_save(state.get("cart_version")),
-        )),
-    )
-    for tier, kwargs in _attempts:
-        try:
-            save_as_npz(rescue_path, state["embeddings"], state["texts"], **kwargs)
-            manifest = save_manifest(rescue_path, state["embeddings"], n,
-                                     texts=state["texts"])
-            if tier != "full":
-                _degraded.append(
-                    "hippocampus (episodic links AND tombstone flags), pattern0 and "
-                    "per_pattern_meta (source file and page locators) were NOT written")
-            break
-        except Exception as e:                        # noqa: BLE001
-            log.error("rescue write FAILED at tier %s for %s: %s", tier, rescue_path, e)
-            _degraded.append(f"full-fidelity write refused: {e}")
-            # ⛔ Never leave a half-written cart behind: it would be listed, and
-            #   it would look like the work is on disk.
-            try:
-                if os.path.exists(rescue_path):
-                    os.unlink(rescue_path)
-            except OSError as rm_err:                 # noqa: BLE001
-                log.error("rescue: could not remove partial file %s: %s",
-                          rescue_path, rm_err)
-
-    if manifest is None:
-        return (f"RESCUE FAILED -- both the full and the passages-only write failed. "
-                f"Reasons, in order: {'; '.join(_degraded)}\n"
+    if not r["ok"]:
+        if r["path"]:
+            # The file exists but could not be proved. ⛔ Do not call that a
+            # rescue: a cart nobody has opened is not a copy anyone can rely on.
+            return (f"RESCUE UNVERIFIED -- {r['error']}\n"
+                    f"Treat the work as STILL ONLY IN MEMORY. Do not remount or "
+                    f"unmount.")
+        return (f"RESCUE FAILED -- {r['error']}\n"
                 f"Your in-memory work is untouched and the original was not written. "
                 f"WARNING: do not remount or unmount -- either would discard it.")
 
-    # ⭐⭐ READ THE FILE BACK. The manifest above was computed over the arrays in
-    #   RAM, so on its own it attests the arrays and not the file. "Your work is
-    #   safe" is a claim about a file, so it has to be made by opening one.
-    try:
-        import cart_io as _cio_rescue
-        _back = _cio_rescue.load_cartridge_safe(rescue_path)
-        n_back = len(_back.get("texts") or [])
-        _emb_back = _back.get("embeddings")
-        shape_back = tuple(getattr(_emb_back, "shape", ())) if _emb_back is not None else None
-    except Exception as e:                            # noqa: BLE001
-        log.error("rescue wrote %s but it did not read back: %s", rescue_path, e)
-        return (f"RESCUE UNVERIFIED -- the file was written to {rescue_path}, but it "
-                f"could not be read back: {e}\n"
-                f"Treat the work as STILL ONLY IN MEMORY. Do not remount or unmount.")
-
-    if n_back != n:
-        log.error("rescue count mismatch for %s: wrote %d, read back %d",
-                  rescue_path, n, n_back)
-        return (f"RESCUE UNVERIFIED -- wrote {n} memories to {rescue_path} but read "
-                f"back {n_back}.\n"
-                f"Treat the work as STILL ONLY IN MEMORY. Do not remount or unmount.")
-
-    size_mb = os.path.getsize(rescue_path) / (1024 * 1024)
-    _log_activity(session_id, "rescue", rescue_name)
-    log.info("rescue wrote %s (%d memories, verified on readback)", rescue_path, n_back)
+    rescue_name = r["name"]
 
     # ⭐ A PARTIAL RESCUE MUST NOT READ AS A CLEAN ONE. The whole value of this
     #   reply is that someone can act on it, and "RESCUED" alone would let a
-    #   caller delete the session believing nothing was lost.
+    #   caller drop the session believing nothing was lost.
     degraded_block = ""
-    if _degraded:
+    if r["degraded"]:
         degraded_block = ("INCOMPLETE -- the passages and embeddings are safe, but: "
-                          + "; ".join(_degraded)
+                          + "; ".join(r["degraded"])
                           + ".\nThe rescued cart is searchable. What it has lost is "
                             "provenance and episodic structure, so check it before "
                             "treating it as a replacement for the original.\n")
 
     return (
         degraded_block
-        + f"RESCUED to '{rescue_name}' -- {n_back} memories, {size_mb:.1f} MB, "
-        f"fingerprint={manifest['fingerprint']}, confirmed by reading the file back "
-        f"(embeddings {shape_back}).\n"
+        + f"RESCUED to '{rescue_name}' -- {r['n']} memories, {r['size_mb']:.1f} MB, "
+        f"fingerprint={r['manifest']['fingerprint']}, confirmed by reading the file "
+        f"back (embeddings {r['shape']}).\n"
         f"Nothing else changed: '{state['cartridge_name']}' is still mounted, still "
         f"marked as having unsaved changes, and its file on disk was not written.\n"
         f"Both onward actions are now safe:\n"
@@ -9606,17 +9754,13 @@ def unmount(session_id: str = "") -> str:
         return "No cartridge mounted."
 
     name = state["cartridge_name"]
-    warning = ""
-    if state["modified"]:
-        # ⚠ PAST TENSE, AND THAT IS THE PROBLEM WITH IT. By the time anyone
-        #   reads this the arrays are already gone, so the sentence is a receipt
-        #   for a loss rather than a chance to avoid one. ⇒ `rescue_unsaved`
-        #   exists now, but it has to be called BEFORE this; whether unmount
-        #   should refuse, or auto-rescue, is a behaviour change on a shipped
-        #   tool and is logged in BUGS.md rather than decided here.
-        warning = (" WARNING: unsaved changes were discarded. To avoid this, call "
-                   "rescue_unsaved(confirm=True) before unmounting -- it copies the "
-                   "view to a new stamped cart.")
+    # ⛔⛔ THIS USED TO BE A RECEIPT, NOT A GUARD. It read "WARNING: unsaved
+    #   changes were discarded" -- PAST TENSE, appended after the arrays were
+    #   already freed, so by the time anyone could read it the work was gone.
+    # ⇒ 2026-12-06, on Andy's ruling: take the rescue instead of reporting the
+    #   loss. Auto-rescue rather than refusing, because refusing changes the
+    #   contract of a shipped tool that callers outside this repo rely on.
+    warning = _auto_rescue_note(state, session_id, "unmount")
 
     # Release the shared payload BEFORE clearing the fields below, so the pool can
     # evict when this was the last holder. Clearing first would orphan the reference.
@@ -9645,11 +9789,15 @@ def unmount(session_id: str = "") -> str:
     state["pattern0"] = None
     state["cart_version"] = None
     state["modified"] = False
+    state["_rescue_last"] = None
     state["sqlite_conn"] = None
     state["is_split_cart"] = False
 
     _log_activity(session_id, "unmount", name)
-    return f"Unmounted '{name}'.{warning}"
+    # ⭐ The note goes FIRST, for the same reason as in mount_cartridge: if a
+    #   caller reads one line of this reply, it should be the one saying work
+    #   was moved, not the one saying the unmount succeeded.
+    return f"{warning}Unmounted '{name}'."
 
 
 # =============================================================================

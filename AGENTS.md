@@ -52,20 +52,33 @@ coverage line is the index; the text is the payload.
 ⚠ **The server is read-only unless it was started with `--writable`.** `memory_store` and
 `save_cartridge` will refuse. Notes are a separate path and are usually available.
 
-### ⛔⛔ If you have stored anything this session, DO NOT remount or unmount until you read this
+### ⚠ If you have stored anything this session, read this before you remount or unmount
 
-Your mount is a copy in RAM. Two things follow, and together they are the one way to lose work
-here:
+Your mount is a copy in RAM, and two facts follow:
 
 1. **`save_cartridge` is refused while your view is stale** — that is, once anyone else has saved
    the cart since you mounted it. The refusal is correct; a stale write would silently revert
    their work.
-2. **`mount_cartridge` and `unmount` reload or free the arrays with no unsaved-changes guard.**
-   A remount is not a refresh. It **discards** everything you stored and did not save.
+2. **A remount is not a refresh.** `mount_cartridge` reloads from disk and `unmount` frees the
+   arrays, so either one replaces whatever you stored and did not save.
 
-⇒ So if a save was refused, or a search came back `stale_mount`, **call `rescue_unsaved()` before
-you do anything else.** With no arguments it previews and writes nothing; `confirm=True` writes
-your in-memory view to a new stamped cartridge and reads the file back to prove it landed.
+⭐ **You are covered by default.** Both of those now copy a dirty view out before they touch it
+and tell you where it went:
+
+```text
+NOTE: this session had unsaved changes, so they were copied to
+'brain-rescue-20261206-113012' (41 memories) before the remount. Mount that
+cart to get them back.
+```
+
+⛔ **But read the line.** If it says `DISCARDED` instead, the automatic rescue failed or hit its
+per-cart cap and **that work is gone** — the reply says which. ⚠ It never blocks the operation
+you asked for, so a successful unmount is not by itself evidence that nothing was lost.
+
+⇒ When you *know* you are about to do something risky — a save came back refused, or a search
+returned `stale_mount` — **call `rescue_unsaved()` yourself** rather than relying on the
+automatic one. With no arguments it previews and writes nothing; `confirm=True` writes your
+in-memory view to a new stamped cartridge and reads the file back to prove it landed.
 
 ```python
 rescue_unsaved()              # preview: what would be written, and where
