@@ -20,9 +20,21 @@
 #     and the id changes and this line stops applying. A decision cannot outlive
 #     the thing it was about.
 #   - A line with no name or no reason is REFUSED at load. The run stops.
-#   - A line that matches nothing is REPORTED. Either the leak is gone -- delete
-#     the line -- or the content drifted and you believe a decision is in force
-#     that is not. The second one is why this file is read out loud every run.
+#   - A line that matches nothing is REPORTED. There are THREE reasons, and the
+#     printed advice is only right for the first:
+#       1. the leak is GONE -- delete the line.
+#       2. the content DRIFTED, so the id no longer matches and you believe a
+#          decision is in force that is not. This is why the file is read out
+#          loud every run.
+#       3. ⛔ THE COMPARISON RANGE MOVED PAST IT. A commit-message finding is
+#          only scanned inside the range being pushed. Once that commit is on
+#          the remote it leaves the compared set, the id stops matching, and
+#          NOTHING IS WRONG. ⚠ Do not delete the line: the commit is immutable,
+#          the decision still stands, and this line is the only record that it
+#          was ever made -- the "already published" section covers file content,
+#          not commit messages. Found 2026-12-05, Andy Grossberg's call to write
+#          it down, after a 12-01 adjudication reported as matching nothing for
+#          exactly this reason.
 #
 # ============================================================================
 # WHY THE ID AND NOT THE TEXT
@@ -35,6 +47,23 @@
 # the #id off the finding, paste it. That is deliberate: an adjudication you
 # could write without looking at the finding is one written without looking at
 # the finding.
+#
+# ⚠ BUT THE OPACITY HAS A COST, AND THE REASON FIELD IS WHERE YOU PAY IT.
+# Andy Grossberg, 2026-12-05, on reading a dangling id: "I would need to see the
+# line to know if it moved." He is right. An id is a hash of content, so the
+# moment the content changes the id resolves to nothing -- and that is precisely
+# the moment you need to know what it pointed at.
+#
+# ⇒ The two arguments above govern WRITING. Neither governs READING, and nothing
+#   stops the reason from carrying a handle that survives the hash:
+#
+#       <file or commit> -- <what kind of thing matched> -- <why it is ok>
+#
+# ⛔ Still not the secret itself. "the product name in README.md:40" is a handle;
+#   writing the product name is making the worse artifact this section warns
+#   about. ⚠ And note the terms file already IS that artifact and lives in this
+#   same directory -- so the argument for opacity here is about not DUPLICATING
+#   it, not about this directory being safe.
 #
 # ============================================================================
 # FORMAT -- one decision per line
