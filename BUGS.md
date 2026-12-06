@@ -11,6 +11,59 @@ Open bugs listed first. Add new entries at the top of "Open"; move to "Closed" w
 
 ## Open
 
+### B-high · `memory_search` reports `empty_cart` for a cart that is not empty, when its contents were written through Membox
+**Reported:** 2026-12-05 22:40. **Found by `gemini-4-neon` (Google Antigravity)** during the first
+cross-vendor test on the confined testbed, by following our own `AGENTS.md` correctly.
+**Affects:** any cart written through Membox and read through the default surface. Worst for
+agents, which have no way to sanity-check the answer against a human's memory of what is in there.
+
+**Symptom.** Immediately after a successful `membox_imprint`:
+
+| surface | reports |
+|---|---|
+| `membox_status` / `membox_search` | `Patterns: 1`, search returns the passage, `score 0.863`, attributed |
+| `get_status` / `memory_search` | ⛔ `Memories: 0`, `search_status: "empty_cart"`, `searched: 0` |
+
+The cart file on disk had already grown 1,053 → 6,134 bytes with `count: 1` and
+`rebuilt_by: multi_cart.imprint_with_meta`. **The data was never in doubt; the reporting was.**
+
+**Cause.** Two mount surfaces hold **separate in-memory state** in the same process:
+`membot_server.py:454 _sessions` for the default mount, and `multi_cart.py` `_new_cart_state()` /
+`get_cart()` for the Membox mount. A Membox imprint updates the second and the file; the first
+still holds the arrays it loaded at mount time. ⇒ This is not staleness in the ordinary sense —
+it is two views that were never connected.
+
+**⛔ Why this is B-high and not C.** `empty_cart` is in `SEARCH_DID_NOT_LOOK`, so it asserts
+**"nothing was searched"** — and a caller is explicitly told that means the store was not
+consulted. ⇒ The status is **accurate about the mount and wrong about the cart**, which is the
+most expensive way to be wrong: a reader concludes the memory is empty and proceeds to re-derive
+or re-write what is already there. ⚠ That is the exact failure the coverage line shipped THIS
+MORNING to prevent, arriving through a path the enum did not anticipate.
+
+**✅ Why it is not A.** Not data loss. A `save_cartridge` through the stale default mount is
+refused by the generation guard (`_cart_generation.assert_writable`): the mount holds generation
+N, Membox wrote N+1, so the save returns `SAVE REFUSED — Nothing was written.`
+⚠ **But note the guard is conditioned on `HAS_OVERLAYS and state.get("cartridge_path")`.** With
+overlays off there is no such protection, and that combination has not been tested.
+
+**Fix options, preferred first.**
+1. ⭐ **A new status, which is the smallest honest change.** `memory_search` should not claim
+   `empty_cart` when a Membox mount of the same cart exists, or when the file on disk is
+   non-empty. Add something like `wrong_surface` or `stale_mount` to `SEARCH_STATUS` — and
+   ⛔ **put it OUTSIDE `SEARCH_DID_NOT_LOOK`**, because the corpus does exist and the caller
+   should be told to re-read, not that there is nothing to read.
+2. Have the default mount notice a generation bump and refresh, or say it cannot.
+3. ⛔ Not recommended: share state between the surfaces. Membox's write-locking exists *because*
+   its state is separate; merging them would undo the isolation that makes it safe.
+
+**Repro.** Mount a cart on a server; `membox_mount` + `membox_imprint` the same cart; then
+`memory_search` on the default session. Compare with `membox_search`.
+
+**⚠ Documentation was wrong too, and that was ours.** The testbed's `AGENTS.md` told agents to
+start with `get_status` + `memory_search` — the wrong surface — so a fresh model following it
+would have reported an empty memory while a handoff sat in the cart. Fixed 2026-12-05 22:45.
+⭐ That instruction was ours; the catch was not.
+
 ### C · Cart-mounting UX: highlight should move immediately + disable search during mount
 **Reported:** 2026-05-03 (Andy, post-provenance-shipping)
 **Affects:** all carts, demo polish.
