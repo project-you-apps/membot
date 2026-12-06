@@ -7930,9 +7930,27 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
                              extra={"stale": {k: _stale.get(k) for k in
                                               ("behind", "current", "loaded",
                                                "out_of_band", "updated_by")}})
+                # ⛔⛔ DO NOT TELL THE CALLER TO REMOUNT WITHOUT THE WARNING.
+                #   Corrected 2026-12-06 after Dennis Palatov pointed it out:
+                #   "a remount reloads from disk and would drop stores that
+                #   haven't been saved yet." Verified -- `mount_cartridge` does
+                #   `state["texts"] = texts` unconditionally and there is NO
+                #   unsaved-changes guard anywhere in it.
+                #   ⚠ The first version of this message said "Remount it", so a
+                #     status built to prevent a WRONG CONCLUSION was handing out
+                #     advice that could cause DATA LOSS.
+                # ⚠⚠ AND THE CORNER NEITHER OF US NAMED FIRST: stale + unsaved
+                #   is genuinely stuck. The save is REFUSED because the view is
+                #   stale, and the remount DISCARDS the unsaved work. There is
+                #   no clean action, so this says so instead of inventing one.
                 + f"This view of '{state['cartridge_name']}' is behind the file on disk. {_why}\n"
-                  f"The cartridge is NOT necessarily empty. Remount it, or read through the "
-                  f"surface that wrote it -- membox_search for a cart written via Membox.")
+                  f"The cartridge is NOT necessarily empty -- these results may just be "
+                  f"incomplete.\n"
+                  f"  - To see the newer content: read through the surface that wrote it "
+                  f"(membox_search for a cart written via Membox), or remount.\n"
+                  f"  - WARNING: remounting reloads from disk and DISCARDS anything stored in "
+                  f"this session that has not been saved. If you have unsaved writes, copy them "
+                  f"out first -- a save will also be refused while this view is stale.")
 
     if not has_embeddings and not has_hamming:
         # ⚠ Mounted but unsearchable. Naming the cartridge here separates

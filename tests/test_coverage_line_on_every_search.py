@@ -212,6 +212,23 @@ class TestDidNotLookIsDistinguishable(unittest.TestCase):
         self.assertEqual(m["searched"], 0)
         self.assertIn("Query too long", reply)
 
+    def test_25_stale_mount_prose_warns_before_it_advises_remount(self):
+        """Dennis Palatov, 2026-12-06: "a remount reloads from disk and would
+        drop stores that haven't been saved yet." Verified -- mount_cartridge
+        overwrites session state with no unsaved-changes guard. The first
+        version of this message said "Remount it" with no warning, so a status
+        built to prevent a wrong conclusion was advising data loss.
+        ⛔ If someone shortens this message, this arm fails."""
+        src = open(os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "membot_server.py"), encoding="utf-8").read()
+        i = src.find("is behind the file on disk")
+        self.assertGreater(i, 0, "the stale_mount prose moved; re-point this test")
+        window = src[i:i + 1200]
+        self.assertIn("DISCARDS", window,
+                      "the remount advice lost its data-loss warning")
+        self.assertIn("refused", window,
+                      "lost the note that a save is also refused while stale")
+
 
 class TestRestBridgeStopsFailingOpen(unittest.TestCase):
     """/search answered {'ok': True} unconditionally until 2026-12-05."""
