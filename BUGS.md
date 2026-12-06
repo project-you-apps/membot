@@ -11,6 +11,69 @@ Open bugs listed first. Add new entries at the top of "Open"; move to "Closed" w
 
 ## Open
 
+### A · `mount_cartridge` and `unmount` destroy unsaved work with no guard — ⬜ NEEDS ANDY'S CALL
+**Reported:** 2026-12-06 11:10, while building `rescue_unsaved`. **Found by** Dennis Palatov's
+correction of our `stale_mount` advice the same morning, then verified in the source rather than
+taken on his word. **Not fixed, deliberately** — every fix changes the behaviour of a shipped
+tool, and both a client integration and the fleet call them.
+
+**Symptom.** Both doors out of a mounted cart discard a dirty view, and neither asks:
+
+| tool | what it does with `state["modified"] == True` |
+|---|---|
+| `mount_cartridge` | assigns `state["texts"]`, `["embeddings"]`, `["hippocampus_raw"]`, `["pattern0"]` unconditionally, then sets `modified = False`. **Nothing is checked and nothing is said.** |
+| `unmount` | clears the same fields, and *then* appends `WARNING: unsaved changes were discarded` — ⚠ **past tense.** By the time anyone reads it the arrays are gone, so the sentence is a receipt for a loss rather than a chance to avoid one. |
+
+⇒ `rescue_unsaved` (2026-12-06) gives both of these a safe predecessor, and all three messages
+now name it. **But naming an action is not enforcing one**, and an agent that does not read
+prose will still walk into this.
+
+**⭐ Why it is filed as A rather than fixed.** Three candidate fixes, and choosing between them
+is a product decision about the surprise budget, not a code decision:
+
+1. **Refuse** when dirty, unless `force=True`. Safest; ⛔ **breaks every existing caller** that
+   remounts over a dirty session today and currently succeeds, including integrations we do not
+   control.
+2. **Auto-rescue, then proceed.** Loses nothing and breaks no return contract — the call still
+   succeeds, and a file exists afterwards. ⚠ But it writes a cartridge nobody asked for, and on
+   a busy agent that is surprise plus disk. The `MEMBOT_RESCUE_MAX_PER_CART` cap bounds it.
+3. **Leave as is**, now that the prose names the action. Cheapest; ⛔ relies on the caller
+   reading.
+
+**⭐ Recommendation (Claude, code lead): 2, auto-rescue.** It is the only one that is both
+non-breaking and lossless, and the cap already exists to bound the cost. A one-line note in the
+reply saying a rescue was taken and naming it keeps it from being silent.
+
+⚠ A read-only mount cannot be dirty (writes are refused for the life of the mount), so none of
+this applies to the consumer case.
+
+### C · A session id longer than 64 characters is silently truncated
+**Reported:** 2026-12-06 11:05, found by the first run of `tests/test_rescue_unsaved.py` — 7 of
+11 arms failed with `Mounted 'testbrain'` *in the failure message*, because the mount had
+succeeded into a different session from the one being asserted on.
+
+**Symptom.** `_resolve_seat` truncates `session_id` to 64 characters and says nothing. A caller
+that passes a long id consistently is unaffected — every call truncates the same way — so this
+is not a live defect today. ⛔ **Two distinct ids sharing their first 64 characters collapse to
+one seat**, and would then share a mount, a store and an activity trail.
+
+**Fix.** Either refuse an over-length id, or hash the tail into the truncated form so distinct
+inputs stay distinct. ⚠ Refusing is the safer direction for a tenancy boundary, but it is a
+contract change; the hash is non-breaking and keeps the ids legible.
+
+### C · A stray `cartridges/tmp_*.tmp` survives a failed generation bump
+**Reported:** 2026-12-06 11:13. `cartridges/tmp_cbha4ja.tmp`, 132 bytes, dated 2026-12-05 11:57
+— a sidecar write that got as far as its temp file and not as far as the rename.
+
+**Symptom.** Harmless on its own: `find_cartridges` skips it (no `.npz`/`.pkl` suffix). ⚠ But it
+is evidence that `cart_generation`'s atomic write has a path that leaves its temp file behind,
+and the leftovers accumulate silently in the same directory as real carts.
+
+**Fix.** Find the failing path — `bump_generation`'s `except` re-raises after unlinking, so the
+likely culprit is a crash or a kill between write and rename — and sweep orphaned
+`tmp_*.tmp` older than an hour at startup. ⛔ Do not sweep on mount: a concurrent writer's temp
+file is not an orphan.
+
 ### B · Membox has no `membox_get_passage`, so a truncated hit cannot be read in full
 **Reported:** 2026-12-05 22:55. **Found by `gemini-4-neon` (Google Antigravity)** on its own
 first Membox search, immediately after the entry below. **Same root cause, second symptom.**

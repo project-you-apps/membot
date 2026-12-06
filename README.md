@@ -249,6 +249,54 @@ Further hardening is underway; this section will say more as it lands.
 
 ## Recent fixes worth pulling
 
+**2026-12-06 — a stale mount holding unsaved work now has a way out that keeps the work.**
+
+⛔ Two doors, and both of them lost it. A save back over the mounted cart is **refused** while
+your view is behind the file — correctly, because a silent stale write costs whatever the other
+seat deleted. And `mount_cartridge` reloads from disk with **no unsaved-changes guard at all**,
+so a remount discards whatever this session stored. ⚠ So the advice both paths gave —
+*"remount, then reapply your changes"* — **named the one action that destroys the changes being
+reapplied.** Fine for a person who can retype three notes; not an action at all for an agent
+that stored fifty passages.
+
+⇒ **`rescue_unsaved()`** writes your in-memory view to a new stamped cartridge. Call it with no
+arguments first and it only previews — nothing is written until `confirm=True`.
+
+```python
+rescue_unsaved()              # preview: names the destination, writes nothing
+rescue_unsaved(confirm=True)  # writes brain-rescue-20261206-110957
+```
+
+Afterwards **both** of the moves above are safe: remount to pick up the newer content, or mount
+the rescue cart and carry on from there.
+
+⭐ What it deliberately does *not* do:
+
+- **It does not repoint your session.** Saving under a different name was never refused, but it
+  also rebinds the session to the copy — so the staleness vanishes without the conflict ever
+  being resolved. A rescue leaves `cartridge_path`, the generation and the modified flag alone:
+  the work is still unsaved *with respect to the original*, and that stays true until you say
+  otherwise.
+- **It does not merge.** Same reason the save refuses rather than merging: make the conflict
+  visible, lose nothing, let a person decide what the cart should finally contain.
+- **It does not claim success without opening the file.** The integrity manifest is computed over
+  the arrays in RAM, so on its own it attests the arrays and not the file — which is exactly how
+  a save that silently dropped four arrays once passed its own integrity check. A rescue reads
+  the cart back and compares the passage count before it says the word "rescued".
+
+⚠ **If the full-fidelity write is refused, it falls back and says so.** Passages and embeddings
+are the irreplaceable part; `hippocampus`, `pattern0` and `per_pattern_meta` are not. A session
+whose positional metadata has drifted — a half-finished store will do it — used to make the save
+refuse outright, which is wrong for the one write that is a last copy. The reply now starts with
+`INCOMPLETE` and names what was left behind.
+
+⚠ **There is a cap:** 5 rescues per cartridge, `MEMBOT_RESCUE_MAX_PER_CART`. A rescue is one
+call to ask for and a whole cart to store, and an agent in a retry loop will ask repeatedly.
+
+⬜ **Still open, on purpose:** `unmount` and `mount_cartridge` still discard a dirty view, and
+`unmount` still reports it in the past tense. Making either refuse, or auto-rescue, changes the
+behaviour of a shipped tool, so it is logged in `BUGS.md` rather than decided quietly.
+
 **2026-12-05 — the REST bridge threw on every request, and nobody noticed.**
 
 ⛔ `membot_rest_bridge.py` called the MCP tools directly — `mb.memory_search(...)`. Since

@@ -35,6 +35,7 @@ and guess. **You no longer have to.**
 | `ok` | true | searched, and returned results |
 | `no_match` | true | **searched and genuinely found nothing** — the query is the problem |
 | `no_visible_match` | true | matches existed but **your seat has hidden them**; see `seat_hidden()` |
+| `stale_mount` | ⚠ true | **it looked, and the answer may be incomplete** — your view is behind the file on disk, so treat this as "do not trust the emptiness". See the next section before you remount |
 | `not_mounted` | ⛔ false | **nothing was searched.** Mount, then retry |
 | `empty_cart` | ⛔ false | mounted, but it holds no embeddings or sign bits |
 | `bad_query` | ⛔ false | refused before searching |
@@ -50,6 +51,38 @@ coverage line is the index; the text is the payload.
 
 ⚠ **The server is read-only unless it was started with `--writable`.** `memory_store` and
 `save_cartridge` will refuse. Notes are a separate path and are usually available.
+
+### ⛔⛔ If you have stored anything this session, DO NOT remount or unmount until you read this
+
+Your mount is a copy in RAM. Two things follow, and together they are the one way to lose work
+here:
+
+1. **`save_cartridge` is refused while your view is stale** — that is, once anyone else has saved
+   the cart since you mounted it. The refusal is correct; a stale write would silently revert
+   their work.
+2. **`mount_cartridge` and `unmount` reload or free the arrays with no unsaved-changes guard.**
+   A remount is not a refresh. It **discards** everything you stored and did not save.
+
+⇒ So if a save was refused, or a search came back `stale_mount`, **call `rescue_unsaved()` before
+you do anything else.** With no arguments it previews and writes nothing; `confirm=True` writes
+your in-memory view to a new stamped cartridge and reads the file back to prove it landed.
+
+```python
+rescue_unsaved()              # preview: what would be written, and where
+rescue_unsaved(confirm=True)  # -> "RESCUED to 'brain-rescue-20261206-110957'"
+```
+
+⭐ **Afterwards both moves are safe:** remount to pick up the newer content, or mount the rescue
+cart and carry on from it. ⚠ **Nothing merges them for you** — the rescue holds your work, the
+original holds the other writer's. Deciding what the cart should finally contain is a human call;
+say so rather than picking one.
+
+⚠ A reply beginning `INCOMPLETE` means your passages and embeddings are safe but provenance or
+episodic links were not written. It names what was dropped. Do not treat that cart as a
+replacement for the original without checking.
+
+ⓘ `rescue_unsaved()` on a clean session answers **"No unsaved changes"** and writes nothing, so
+it is safe to call as a check before any remount.
 
 ---
 
