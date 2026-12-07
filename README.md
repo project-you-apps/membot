@@ -47,6 +47,11 @@ construction, which matters when the data is not allowed to leave a building.
 
 ## Quick start
 
+> ⭐ **Attaching a specific client?** [`CONNECT.md`](CONNECT.md) holds the per-platform recipes
+> — stdio versus HTTP, and how to confine an instance to a single cartridge so a **writable**
+> server cannot reach the rest. ⛔ Read it before pointing an agent at a server that holds
+> anything you care about: `--writable` is **server-wide**.
+
 ### Prerequisites
 
 - Python 3.10+
