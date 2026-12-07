@@ -25,6 +25,37 @@ one seat**, and would then share a mount, a store and an activity trail.
 inputs stay distinct. ⚠ Refusing is the safer direction for a tenancy boundary, but it is a
 contract change; the hash is non-breaking and keeps the ids legible.
 
+### C · The test suite writes into the real cartridge folder, including beside the shipped sample cart
+**Reported:** 2026-12-07 13:05, measured during a full-suite run after the write audit.
+**Count:** the real `cartridges/` folder went from **136 files to 151** across one run of all
+74 test files.
+
+**Symptom.** Suites create throwaway carts in the live cartridge directory rather than in a
+temporary one — `autocreate*`, `journaltest*`, `savecopy*`, `outcomecopy*`, `savevictim*`
+— and they refresh **sidecars beside `attention-is-all-you-need.cart.npz`**, which is the
+sample cart this repo *ships* (it is the one `.npz` exempted from `.gitignore`).
+
+ⓘ **Nothing is at risk of being committed:** every artifact matches an ignore rule
+(`cartridges/*.npz`, `cartridges/*.json`, `*.journal.jsonl`, `*.journal.jsonl.hwm`,
+`*.journal.jsonl.lock`). Verified. ⇒ This is hygiene and test-isolation, not exposure.
+
+**⚠ Why it is worth fixing rather than tolerating.** Two reasons beyond tidiness:
+- A suite that writes outside its own temp directory **cannot be trusted to tell you
+  whether the code under test writes outside its sandbox.** That is not hypothetical: the
+  first run of `tests/test_save_confinement.py` reported 11 of 11 arms OK while itself
+  putting two files in this folder, because its escape detector only watched the fixture's
+  decoy. ⇒ A confinement test that leaks is worse than no confinement test.
+- The accumulated artifacts are indistinguishable from real carts by name, so
+  `find_cartridges` lists them and anyone reading the folder has to know which prefixes are
+  rubbish.
+
+**Fix.** `tests/test_save_confinement.py` already carries the mechanism:
+`_assert_real_folder_untouched()` snapshots the real folder by filename and fails the arm
+that changed it, with a companion arm asserting the detector's **aim** rather than only its
+arithmetic. ⇒ Promote that to a shared test helper and have every suite that touches a cart
+use a `tempfile.mkdtemp()` fixture. ⚠ Sweeping the existing strays is a separate, deliberate
+step: some are sidecars of a tracked file, so deleting them is not purely additive.
+
 ### C · A stray `cartridges/tmp_*.tmp` survives a failed generation bump
 **Reported:** 2026-12-06 11:13. `cartridges/tmp_cbha4ja.tmp`, 132 bytes, dated 2026-12-05 11:57
 — a sidecar write that got as far as its temp file and not as far as the rename.
