@@ -413,5 +413,144 @@ class SaveConfinementCase(unittest.TestCase):
             "REAL_CARTS resolved inside the fixture's own tmp tree")
 
 
+class NonCartWriteDestinationCase(unittest.TestCase):
+    """The OTHER write destinations the 2026-12-07 write audit found.
+
+    The audit enumerated 56 write calls across 16 modules. 27 derive from the
+    mounted cart path and are confined by construction; 16 are caller-supplied
+    primitives; 4 write to memory. **9 escaped**, across four defects, and these
+    arms pin all four.
+
+    ⭐⭐ THE RULE THE AUDIT REDUCED TO, which these arms exist to keep true:
+
+        A destination DERIVED from what you mounted is confined.
+        A destination NAMED is not.
+
+    Every escape was a path built from a constant or a bare name. Nobody ever
+    decided they should escape -- naming silently opts out of every gate the
+    mount applied.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="membot-nonecart-test-")
+        self.sandbox = os.path.join(self.tmp, "sandbox", "cartridges")
+        self.decoy = os.path.join(self.tmp, "decoy")
+        os.makedirs(self.sandbox, exist_ok=True)
+        os.makedirs(self.decoy, exist_ok=True)
+        self._saved = (mb.BASE_DIR, mb.CARTRIDGE_DIRS, cart_io.CARTRIDGE_DIRS,
+                       cart_io.BASE_DIR)
+        mb.BASE_DIR = self.decoy
+        cart_io.BASE_DIR = self.decoy
+        mb.CARTRIDGE_DIRS = [self.sandbox]
+        cart_io.CARTRIDGE_DIRS = [self.sandbox]
+
+    def tearDown(self):
+        (mb.BASE_DIR, mb.CARTRIDGE_DIRS, cart_io.CARTRIDGE_DIRS,
+         cart_io.BASE_DIR) = self._saved
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # -- the confinement predicate itself ---------------------------------
+
+    def test_20_is_confined_detects_both_states(self):
+        """⭐ A predicate that cannot say False is not a predicate."""
+        self.assertTrue(mb._is_confined(), "scoped fixture read as unconfined")
+        cart_io.CARTRIDGE_DIRS = [os.path.join(self.decoy, "cartridges")]
+        mb.CARTRIDGE_DIRS = cart_io.CARTRIDGE_DIRS
+        self.assertFalse(mb._is_confined(),
+                         "CARTRIDGE_DIRS[0] == BASE_DIR/cartridges is the "
+                         "UNCONFINED default and must read as such")
+
+    # -- B4: the redaction review log -------------------------------------
+
+    def test_21_redaction_log_redirects_only_when_confined(self):
+        p = mb.redaction_log_path()
+        self.assertIsNotNone(p, "confined instance must not use the shared default")
+        self.assertTrue(os.path.abspath(p).startswith(
+            os.path.abspath(self.sandbox) + os.sep), p)
+
+        # ⭐ And unconfined it must return None rather than a path, so an ordinary
+        #   deployment keeps the one append-only log it already has.
+        cart_io.CARTRIDGE_DIRS = [os.path.join(self.decoy, "cartridges")]
+        mb.CARTRIDGE_DIRS = cart_io.CARTRIDGE_DIRS
+        self.assertIsNone(mb.redaction_log_path(),
+                          "unconfined must defer to redact.py's own default; "
+                          "returning a path here would move an existing log and "
+                          "split it from cartridge_builder's")
+
+    # -- B3: the carriage ledger ------------------------------------------
+
+    def test_22_carriage_dir_is_inside_the_sandbox(self):
+        """`carriage.py` takes `dirpath`, so the escape was at the call site."""
+        import carriage as _car
+        cdir = os.path.join(mb.default_save_dir(), "carriages")
+        self.assertTrue(os.path.abspath(cdir).startswith(
+            os.path.abspath(self.sandbox) + os.sep), cdir)
+        _car.record_ask(cdir, "seat-x", "MCP", "a query",
+                        expectation="", expect_ref="ref-1")
+        self.assertTrue(os.path.isdir(cdir), "carriage wrote nothing")
+        self.assertEqual([], self._files_under(self.decoy),
+                         "carriage escaped into BASE_DIR")
+
+    # -- B1: the Mempack cache, and the regression I nearly shipped -------
+
+    def test_23_mempack_cache_is_NOT_inside_the_cartridge_dirs(self):
+        """⛔⛔ THE ARM THAT MATTERS MOST HERE, and it guards a fix, not a bug.
+
+        The audit's first instinct was to move the Mempack cache under
+        `CARTRIDGE_DIRS[0]` along with everything else. ⇒ That would have been a
+        WORSE bug than the escape: `find_cartridges()` scans that folder, so every
+        cached Mempack would have appeared as a mountable local cart -- one owner's
+        Mempack in another owner's cart list.
+
+        ⭐ Caught only because the session cart still held the 2026-05-14 decision
+          that this directory is a throwaway cache of a Supabase blob. The
+          authoritative copy is Postgres under RLS; this is scratch space.
+        """
+        cache = mb.mempack_cache_dir()
+        sandbox = os.path.abspath(self.sandbox) + os.sep
+        self.assertFalse(os.path.abspath(cache).startswith(sandbox),
+                         "the Mempack cache is inside CARTRIDGE_DIRS, so "
+                         "find_cartridges() will list cached Mempacks as carts")
+        for d in mb.CARTRIDGE_DIRS:
+            self.assertFalse(
+                os.path.abspath(cache).startswith(os.path.abspath(d) + os.sep),
+                f"Mempack cache sits inside a scanned cartridge dir: {d}")
+
+    def test_24_mempack_cache_is_portable_and_lazy(self):
+        """⚠ Was a hardcoded "/tmp", which is not a temp directory on Windows --
+        it resolves against the current drive."""
+        cache = mb.mempack_cache_dir()
+        self.assertTrue(
+            os.path.abspath(cache).startswith(
+                os.path.abspath(tempfile.gettempdir())),
+            f"cache not under the platform temp dir: {cache}")
+        self.assertTrue(os.path.isdir(cache), "not created on first call")
+        # Idempotent: a second call must not raise on an existing directory.
+        self.assertEqual(cache, mb.mempack_cache_dir())
+
+    @unittest.skipIf(os.name == "nt",
+                     "POSIX modes are not applied on Windows; %TEMP% is already "
+                     "per-user there, so the isolation comes from the path")
+    def test_25_mempack_cache_is_owner_only_on_posix(self):
+        """⛔ `exist_ok=True` does NOT chmod a directory that already exists, so
+        the fix has to REPAIR a world-readable one left by an earlier run. This
+        arm creates the bad state deliberately and checks it is repaired."""
+        import stat
+        cache = mb.mempack_cache_dir()
+        os.chmod(cache, 0o755)                       # the pre-fix state
+        cache = mb.mempack_cache_dir()               # must repair it
+        mode = stat.S_IMODE(os.stat(cache).st_mode)
+        self.assertEqual(mode, 0o700, f"mode is {oct(mode)}, not 0o700")
+
+    # -- helper ------------------------------------------------------------
+
+    def _files_under(self, root):
+        found = []
+        for d, _dirs, files in os.walk(root):
+            for f in files:
+                found.append(os.path.relpath(os.path.join(d, f), root))
+        return sorted(found)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

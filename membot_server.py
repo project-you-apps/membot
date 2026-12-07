@@ -57,6 +57,7 @@ import contextlib     # search_slot context manager
 import struct
 import hashlib
 import pickle
+import tempfile
 import sqlite3
 import zlib
 import time
@@ -1280,10 +1281,91 @@ def init_gpu():
 # CARTRIDGE I/O
 # ============================================================
 
-# Local cache for Mempack blobs fetched from Supabase Storage.
-# Files are downloaded on mount and overwritten on subsequent mounts.
-MEMPACK_CACHE_DIR = os.path.join("/tmp", "mempack_cache")
-os.makedirs(MEMPACK_CACHE_DIR, exist_ok=True)
+# ═════════════════════════════════════════════════════════════════════════════
+# LOCAL CACHE FOR MEMPACK BLOBS FETCHED FROM SUPABASE STORAGE
+# ═════════════════════════════════════════════════════════════════════════════
+#
+# ⭐ A CACHE IS WHAT THIS IS SUPPOSED TO BE, and that was decided deliberately on
+#   2026-05-14 when Mempacks moved to Supabase: *"fetch the blob from Supabase
+#   Storage to /tmp/mempack_cache/<mempack_id>.cart.npz, then the existing mount
+#   infrastructure reads from there. Overwrites on each mount, no eviction.
+#   Simple."* The authoritative copy is Postgres plus a private Storage bucket,
+#   both under RLS. ⇒ So this directory is throwaway BY DESIGN and stays a temp
+#   directory.
+#
+# ⛔⛔ AND IT MUST NOT MOVE INTO `CARTRIDGE_DIRS`, which is where the 2026-12-07
+#   write audit first proposed putting it. `find_cartridges()` SCANS that folder,
+#   so a cached Mempack would appear there as a mountable local cart -- one
+#   owner's Mempack showing up in another's cart list. That is a worse bug than
+#   the one it would have fixed, and the only reason it was caught is that the
+#   session cart still held the 05-14 rationale.
+#
+# ⚠ WHAT THE 05-14 DECISION DID NOT COVER, because it was reasoning about storage
+#   cost and scale on a single-tenant droplet. Three properties this directory
+#   should have had from the start and now has:
+#
+#   1. OWNER-ONLY. A cache of someone's memory is their business and nobody
+#      else's, so the directory is created mode 0o700.
+#      ⛔ `exist_ok=True` DOES NOT CHANGE THE MODE OF A DIRECTORY THAT ALREADY
+#      EXISTS, so creating it correctly from now on would leave an
+#      already-created one exactly as it was. The chmod below REPAIRS it, and on
+#      any box that has run this code before, that repair IS the fix. Existence
+#      is not operation.
+#      ⓘ Mode rather than per-owner subdirectories, because `owner_id` is not in
+#      scope at all four call sites and threading it through would be a larger
+#      change than the problem warrants.
+#
+#   2. PORTABLE. A hardcoded "/tmp" was correct when this only ran on the
+#      droplet. It now runs on Windows desktops, where "/tmp" is not a temp
+#      directory at all -- it resolves against the current drive. ⭐
+#      `tempfile.gettempdir()` gives the per-user %TEMP% on Windows and /tmp on
+#      Linux, so one call is right on both.
+#
+#   3. LAZY. The old import-time `makedirs` ran on every process start, including
+#      those that never touch a Mempack, and before any scoping was consulted.
+
+
+def _is_confined() -> bool:
+    """True when this instance was scoped with MEMBOT_CARTRIDGE_DIRS.
+
+    ⭐ Derived by COMPARISON rather than by re-reading the environment, so it follows
+      `cart_io.CARTRIDGE_DIRS` wherever that was rebound -- which is what tests do, and
+      what an embedder could do. Reading the env var here would quietly disagree with the
+      rest of the module.
+    """
+    return os.path.abspath(default_save_dir()) != \
+        os.path.abspath(os.path.join(BASE_DIR, "cartridges"))
+
+
+def redaction_log_path():
+    """Where this instance's redaction review log belongs, or None for redact.py's default.
+
+    ⭐ RETURNS None WHEN UNCONFINED, ON PURPOSE. An append-only audit log split across two
+      paths is worse than one log in the old place, and `cartridge_builder` writes to the
+      same file without importing `cart_io`. ⇒ So an ordinary deployment keeps writing
+      exactly where it always did, and only a SCOPED instance is redirected into its own
+      sandbox. Same principle as `default_save_dir` itself: confine the scoped instance,
+      move nobody else's files.
+    """
+    if not _is_confined():
+        return None
+    return os.path.join(default_save_dir(), redact.DEFAULT_LOG_NAME)
+
+
+def mempack_cache_dir() -> str:
+    """The local Mempack cache directory, created owner-only on first use.
+
+    ⚠ Chmods an existing directory as well as a new one -- see note 2 above.
+    """
+    d = os.path.join(tempfile.gettempdir(), "mempack_cache")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError as e:                               # noqa: BLE001
+        # Windows ignores most of the POSIX mode, and a read-only mount would
+        # refuse. Neither is a reason to fail a mount; the directory is a cache.
+        log.debug("mempack cache: chmod 0700 not applied to %s: %s", d, e)
+    return d
 
 
 def _supabase_available() -> bool:
@@ -1704,7 +1786,7 @@ def find_mempacks(owner_id: str | None = None) -> list[dict]:
         owner_id: Supabase user UUID. If None, returns all Mempacks (admin/debug).
 
     Returns: list of dicts shaped to match the previous filesystem walker:
-      name, path (eventual local cache path under MEMPACK_CACHE_DIR), owner_id,
+      name, path (eventual local cache path under mempack_cache_dir()), owner_id,
       format, size_mb, has_manifest. Plus new fields: mempack_id, storage_status,
       cart_type, pattern_count.
     """
@@ -1740,7 +1822,7 @@ def find_mempacks(owner_id: str | None = None) -> list[dict]:
         manifest = row.get("manifest") or {}
         results.append({
             "name":           row["name"],
-            "path":           os.path.join(MEMPACK_CACHE_DIR, f"{mempack_id}.cart.npz"),
+            "path":           os.path.join(mempack_cache_dir(), f"{mempack_id}.cart.npz"),
             "owner_id":       row["user_id"],
             "format":         "npz",
             "size_mb":        round(size_bytes / (1024 * 1024), 2),
@@ -1850,7 +1932,7 @@ def _mempack_persist_new_pattern(state: dict, new_text: str, new_emb: np.ndarray
 
     # 6. Update the local cache file so subsequent mounts in this same droplet
     # session pick up the new state without a Supabase fetch round-trip.
-    cache_path = os.path.join(MEMPACK_CACHE_DIR, f"{mempack_id}.cart.npz")
+    cache_path = os.path.join(mempack_cache_dir(), f"{mempack_id}.cart.npz")
     try:
         with open(cache_path, "wb") as f:
             f.write(blob_bytes)
@@ -1971,7 +2053,7 @@ def _mempack_persist_pattern_update(
     sbs.update_mempack_metadata(**metadata_kwargs)
 
     # 6. Refresh local cache so subsequent same-droplet mounts skip the round-trip
-    cache_path = os.path.join(MEMPACK_CACHE_DIR, f"{mempack_id}.cart.npz")
+    cache_path = os.path.join(mempack_cache_dir(), f"{mempack_id}.cart.npz")
     try:
         with open(cache_path, "wb") as f:
             f.write(blob_bytes)
@@ -3460,8 +3542,12 @@ async def rest_sync(request: Request) -> JSONResponse:
         if not exchanges:
             return JSONResponse({"status": "ok", "appended": 0}, headers=_cors_headers())
 
-        # Ensure cartridges directory exists
-        cart_dir = os.path.join(BASE_DIR, "cartridges")
+        # ⛔ Was os.path.join(BASE_DIR, "cartridges") -- the folder beside this file rather
+        #   than the folder this instance was scoped to. Unreachable from a confined stdio
+        #   instance (this is the HTTP sync route), so it was the least urgent of the four
+        #   escapes found by the 2026-12-07 write audit, but it is the same defect.
+        # ⚠ These files GROW: the default folder already holds a 72 MB and a 25 MB one.
+        cart_dir = default_save_dir()
         os.makedirs(cart_dir, exist_ok=True)
 
         sync_file = os.path.join(cart_dir, f"heartbeat_{machine}.jsonl")
@@ -8964,7 +9050,8 @@ def memory_store(content: str, tags: str = "", session_id: str = "") -> str:
         # ⛔ Never fail the store because the audit append failed -- but say so loudly,
         # because a redaction nobody can review is the part an auditor asks about.
         try:
-            redact.append_review_log(_secrets, origin="", label="memory_store")
+            redact.append_review_log(_secrets, origin="", label="memory_store",
+                                     log_path=redaction_log_path())
         except Exception as _log_err:                  # noqa: BLE001
             log.error(f"memory_store: redaction review log append FAILED: {_log_err}")
 
@@ -9931,7 +10018,10 @@ def _carriage_score(ask: dict, results: list, seat: str, surface: str) -> str:
     fuzzy matching here is precisely the circular judgment the rank tier exists to avoid.
     """
     import carriage as _car
-    cdir = os.path.join(BASE_DIR, "carriages")
+    # ⛔ was os.path.join(BASE_DIR, "carriages"). `carriage.py` itself is clean -- it takes
+    #   `dirpath` as a parameter -- so the escape was here, at the call site, which is where
+    #   a caller-supplied-path module has to be gated.
+    cdir = os.path.join(default_save_dir(), "carriages")
 
     if not ask.get("expect_ref"):
         return (f"⏱ expectation recorded as {ask['id']}, left OPEN — prose needs an "
@@ -10020,7 +10110,7 @@ def multi_search(query: str, top_k: int = 10, scope: str = "all",
     if expect or expect_ref:
         try:
             import carriage as _car
-            _cdir = os.path.join(BASE_DIR, "carriages")
+            _cdir = os.path.join(default_save_dir(), "carriages")   # ⛔ was BASE_DIR
             _seat = _resolve_session_id(session_id)
             _ask = _car.record_ask(_cdir, _seat, surface, query,
                                    expectation=expect, expect_ref=expect_ref,
@@ -11750,7 +11840,7 @@ def _mempack_load_for_mutation(mempack_id: str) -> tuple[dict, str, np.ndarray, 
         raise ValueError(
             f"Mempack {mempack_id} not ready (status={mp.get('storage_status')})"
         )
-    cache_path = os.path.join(MEMPACK_CACHE_DIR, f"{mempack_id}.cart.npz")
+    cache_path = os.path.join(mempack_cache_dir(), f"{mempack_id}.cart.npz")
     pseudo = {
         "owner_id":   mp["user_id"],
         "name":       mp["name"],
