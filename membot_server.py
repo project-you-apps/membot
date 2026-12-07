@@ -1208,6 +1208,7 @@ def _write_blocked(state: dict) -> str | None:
 # working. New read-path code should import `cart_io` directly and skip the server entirely.
 from cart_io import (          # noqa: F401  (re-exported for backward compatibility)
     CARTRIDGE_DIRS,
+    default_save_dir,
     LOADED_FP_KEY,
     compute_fingerprint,
     fingerprint_cart_file,
@@ -7658,7 +7659,9 @@ def subcart_export(name: str, out_name: str = "", session_id: str = "") -> str:
         return (f"Sub-cart '{name}' resolved to 0 passages in this cart; nothing to export. "
                 f"({result['stats']['unresolved']} key(s) unresolved.)")
 
-    save_dir = os.path.join(BASE_DIR, "cartridges")
+    # ⛔ Was os.path.join(BASE_DIR, "cartridges"): an export is a WHOLE CART written
+    #   by name, so a confined instance exported straight out of its sandbox.
+    save_dir = default_save_dir()
     os.makedirs(save_dir, exist_ok=True)
     try:
         safe = sanitize_name(out_name or f"{manifest['name']}-export")
@@ -9221,7 +9224,13 @@ def save_cartridge(name: str = "", session_id: str = "") -> str:
     except ValueError as e:
         return str(e)
 
-    save_dir = os.path.join(BASE_DIR, "cartridges")
+    # ⛔⛔ THE CONFINEMENT HOLE, closed 2026-12-07. This read
+    #   `os.path.join(BASE_DIR, "cartridges")` -- the folder next to this file, NOT the
+    #   folder this instance was scoped to. MEMBOT_CARTRIDGE_DIRS gates reads via
+    #   `is_trusted_directory`; it never touched this line, so a scoped instance read
+    #   one cart and wrote into a folder of 53. See `default_save_dir` in cart_io.py for
+    #   the two-write-path account and why the existing tests could not see it.
+    save_dir = default_save_dir()
     os.makedirs(save_dir, exist_ok=True)
 
     save_path = os.path.join(save_dir, f"{save_name}.cart.npz")
@@ -9415,7 +9424,10 @@ def _rescue_write(state: dict, session_id: str) -> dict:
            "size_mb": 0.0, "shape": None}
 
     n = len(state["texts"])
-    save_dir = os.path.join(BASE_DIR, "cartridges")
+    # ⛔ Same hole as save_cartridge. A rescue that lands outside the sandbox is worse
+    #   than most: it fires automatically on remount/unmount, so it would have seeded
+    #   the main folder with rescue carts nobody asked for.
+    save_dir = default_save_dir()
     try:
         base = sanitize_name(state["cartridge_name"] or "")
     except ValueError as e:
@@ -9642,7 +9654,7 @@ def rescue_unsaved(session_id: str = "", confirm: bool = False) -> str:
         stale_line = ("  Staleness UNKNOWN (no generation sidecar for this mount) -- "
                       "treat a remount as destructive.\n")
 
-    save_dir = os.path.join(BASE_DIR, "cartridges")
+    save_dir = default_save_dir()   # ⛔ was BASE_DIR/cartridges; see cart_io.default_save_dir
     try:
         base = sanitize_name(state["cartridge_name"])
     except ValueError as e:
@@ -13087,7 +13099,10 @@ if __name__ == "__main__":
         matching = [c for c in carts if cart_name.lower() in c["name"].lower()]
         if not matching:
             log.info(f"Cartridge '{cart_name}' not found — creating empty cartridge")
-            save_dir = os.path.join(BASE_DIR, "cartridges")
+            # ⛔ was BASE_DIR/cartridges. `--mount <name>` on a confined instance would
+            #   have CREATED the missing cart outside the sandbox and then mounted it
+            #   from there, quietly widening the instance by one cart at startup.
+            save_dir = default_save_dir()
             os.makedirs(save_dir, exist_ok=True)
             empty_path = os.path.join(save_dir, f"{cart_name}.cart.npz")
             empty_emb = np.zeros((0, 768), dtype=np.float32)

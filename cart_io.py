@@ -163,6 +163,73 @@ else:
         os.path.join(BASE_DIR, "..", "vector-benchmark-demo", "cuda", "self_contained_cart_test"),
     ]
 
+
+# ═════════════════════════════════════════════════════════════════════════════
+# WHERE A CART WRITTEN BY NAME MUST LAND
+# ═════════════════════════════════════════════════════════════════════════════
+#
+# ⛔⛔ THE BUG THIS EXISTS TO CLOSE, measured 2026-12-07. There are TWO write
+#   paths in this codebase and only ONE of them was ever confined:
+#
+#     multi_cart._persist_cart  ->  writes back to the path it MOUNTED FROM.
+#                                   Confined for free, and not by anyone's
+#                                   foresight: the mount was gated by
+#                                   `is_trusted_directory`, so the directory it
+#                                   came from is trusted by construction.
+#
+#     save_cartridge            ->  os.path.join(BASE_DIR, "cartridges") + a
+#                                   NAME. BASE_DIR is wherever membot_server.py
+#                                   happens to live, so a confined instance
+#                                   wrote straight past its sandbox and into the
+#                                   main cartridge folder.
+#
+#   ⇒ Codex, started with MEMBOT_CARTRIDGE_DIRS pointed at a testbed, could read
+#     only its own cart -- correct, and tested -- and then saved that cart into
+#     the folder holding 53 others, two of them a client's. Nothing was
+#     overwritten ONLY because the name happened not to collide. Google's
+#     Antigravity was never exposed to this, for the one reason above: it writes
+#     through the mounted path.
+#
+# ⭐⭐⭐ THE LESSON, which outlives the bug: A CONFINEMENT TESTED IN ONE DIRECTION
+#   IS NOT TESTED. MEMBOT_CARTRIDGE_DIRS governs READS. Every test written for it
+#   asked "can it reach IN?" -- find_cartridges returns 1, is_trusted_directory
+#   both ways, with a control -- and every one of them passed, correctly. Not one
+#   asked "can it reach OUT?", which is the half the promise was actually about.
+#
+# ⚠ AND WHY 19 PASSING ARMS COULD NOT HAVE CAUGHT IT, which is the subtler trap:
+#   the rescue fixture set `BASE_DIR = tmp` AND `CARTRIDGE_DIRS = [tmp/cartridges]`.
+#   Inside that fixture `os.path.join(BASE_DIR, "cartridges")` and
+#   `CARTRIDGE_DIRS[0]` are THE SAME STRING. The faulty expression and the correct
+#   one were indistinguishable, so no arm could have failed no matter what it
+#   asserted. ⇒ A fixture that patches both the right source and the wrong one
+#   COLLAPSES THEM INTO ONE. The arms in tests/test_save_confinement.py keep the
+#   two directories DISJOINT on purpose -- that disjointness is the entire reason
+#   they have the power to fail.
+
+
+def default_save_dir() -> str:
+    """The directory a cart written BY NAME (not via a mounted path) must land in.
+
+    ⭐ UNCONFINED, THIS CHANGES NOTHING. `CARTRIDGE_DIRS[0]` is literally
+      `os.path.join(BASE_DIR, "cartridges")` per the default above, so every
+      existing deployment keeps writing exactly where it wrote before. Confined,
+      it is the sandbox. That equivalence is what makes the fix safe to ship
+      without a migration.
+
+    ⚠ Reads the module global at CALL time, deliberately. Tests and embedders
+      rebind `cart_io.CARTRIDGE_DIRS`; a value captured at import would silently
+      ignore them and reintroduce exactly the class of bug this closes.
+
+    ⚠ `CARTRIDGE_DIRS` cannot normally be empty -- the env branch filters blank
+      entries and the default branch is a literal list -- but a caller that
+      rebinds it to `[]` would otherwise take an IndexError in the middle of a
+      save. Falling back costs nothing and never loses someone's work.
+    """
+    if CARTRIDGE_DIRS:
+        return CARTRIDGE_DIRS[0]
+    return os.path.join(BASE_DIR, "cartridges")
+
+
 _HIPPO_FORMAT = '<I B B I I I I H I B B 34s'
 
 

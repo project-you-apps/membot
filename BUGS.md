@@ -142,6 +142,86 @@ would have reported an empty memory while a handoff sat in the cart. Fixed 2026-
 
 ## Closed
 
+### A · `MEMBOT_CARTRIDGE_DIRS` confined reads only, so a scoped instance wrote outside its sandbox
+**Reported:** 2026-12-07 00:40, by Andy asking the one question the whole evening's
+testing had not: *"Where did the cart end up?"* **Fixed and verified:** same night.
+
+**Symptom.** A Codex instance started with `MEMBOT_CARTRIDGE_DIRS` pointed at
+`codex-testbed/cartridges` could see exactly one cart — correct, and tested — stored a memory,
+called `save_cartridge`, and reported success. The cart landed in
+`membot/cartridges/codex-agent.cart.npz` (8018 bytes), the folder holding **53 other carts, two
+of them a client's.** The testbed still held the 4435-byte seed. ⛔ Nothing was overwritten
+**only because the name did not collide**; a scoped instance saving as `heartbeat` or
+the name of any cart already in that folder would have replaced a real cart with its own,
+last-writer-wins.
+
+**⭐⭐⭐ Root cause: TWO WRITE PATHS, ONE CONFINED.**
+
+| path | destination | confined? |
+|---|---|---|
+| `multi_cart._persist_cart` | the path it **mounted from** | **yes** — the mount was gated by `is_trusted_directory`, so its directory is trusted by construction |
+| `save_cartridge` + 4 others | `os.path.join(BASE_DIR, "cartridges")` + a **name** | **no** — `BASE_DIR` is wherever `membot_server.py` lives |
+
+⇒ Google's Antigravity was never exposed to this, and not through anyone's foresight: Membox
+writes through the mounted path. The distinction was invisible because nothing named it.
+
+**⭐⭐⭐ The lesson, which outlives the bug: A CONFINEMENT TESTED IN ONE DIRECTION IS NOT TESTED.**
+`MEMBOT_CARTRIDGE_DIRS` governs **reads**. Every test written for it on 2026-12-05 asked *"can
+it reach IN?"* — `find_cartridges` returns 1, `is_trusted_directory` both ways, **with a
+control** — and every one passed, correctly. Not one asked *"can it reach OUT?"*, which is the
+half the promise was about. The promise was *"it cannot reach anything else."*
+
+**⚠⚠ And why 19 passing arms in `test_rescue_unsaved.py` could not have caught it** — the
+subtler half, and the part that generalizes to any suite. The fixture does:
+
+```python
+mb.BASE_DIR = self.tmp
+mb.CARTRIDGE_DIRS = [self.carts]        # self.carts == tmp/cartridges
+```
+
+Inside it, `os.path.join(BASE_DIR, "cartridges")` and `CARTRIDGE_DIRS[0]` are **the same
+string.** The faulty expression and the correct one were indistinguishable, so **no arm could
+have failed regardless of what it asserted.** ⇒ **A fixture that patches both the right source
+of truth and the wrong one collapses them into a single value**, and every assertion downstream
+silently becomes a tautology.
+
+**⭐⭐ Second-order finding, worth more than the first: the bug switched off a guard.** The
+stale-write refusal in `save_cartridge` is gated on
+`os.path.abspath(save_path) == os.path.abspath(state["cartridge_path"])`. With `save_dir`
+resolving outside the sandbox, that equality **could never be true** for a confined instance.
+⇒ The bug did not merely misplace a file; it **silently disabled last-writer-wins protection for
+exactly the instances we had just finished locking down.** A bug in a path disables every guard
+that keys on that path.
+
+**Fix.** `cart_io.default_save_dir()` — returns `CARTRIDGE_DIRS[0]`, falling back to
+`BASE_DIR/cartridges` only if that list is empty. ⭐ **Unconfined this changes nothing**:
+`CARTRIDGE_DIRS[0]` *is* `os.path.join(BASE_DIR, "cartridges")` by definition, so Dennis,
+both external deployments and the droplet keep writing exactly where they wrote before —
+asserted as a
+control arm, because a fix that relocated saves would be a regression. Applied at all five
+by-name write sites: `save_cartridge`, `_rescue_write`, `rescue_unsaved`, `subcart_export`, and
+the CLI `--mount` auto-create (which would have **created** a missing cart outside the sandbox
+and then mounted it, widening the instance at startup).
+
+**Verified.** `tests/test_save_confinement.py`, 12 arms, with the two directories **disjoint on
+purpose** — arm 1 asserts that disjointness, because it is the only thing stopping a future
+tidy-up from folding the fixture back into the shape that cannot fail. Plus an end-to-end run
+under the real testbed env: save landed in the testbed, `new in MAIN membot: []`.
+
+**⛔ And the first run of that new suite reproduced the very bug it tests for.** All 11 arms
+reported OK while the suite wrote two files into the real `membot/cartridges`: `tearDown`
+restored the globals **before** calling `unmount`, and unmount fires an auto-rescue, so the
+rescue resolved against the real configuration. ⭐⭐ It passed because `escaped_files()` walks
+the **decoy** only — the escape went to a **third** location no assertion was aimed at. The
+same error, one level up. Fixed by unmounting inside the patched config and adding a detector
+that watches the real folder by name-set difference, with an arm asserting that detector's
+**aim** (its set arithmetic is trivial; what rots silently is where it points).
+
+**⚠ Still open, same class, deliberately not changed tonight** — destinations built from
+`BASE_DIR` rather than from the mount: `MEMPACK_BASE_DIR` (`cartridges/users`), the REST sync's
+`heartbeat_<machine>.jsonl` (`membot_server.py:3464`, HTTP-only), and `BASE_DIR/carriages`.
+⇒ These belong to the full Mem\*Suite write audit, not to this fix.
+
 ### A · A stdio server could die before answering `initialize`, and the client showed no error
 **Reported:** 2026-12-06 19:55. **Found by ChatGPT Codex**, which could not see a single Membot
 tool and then diagnosed its own failure from the traceback. **Fixed:** same evening.
