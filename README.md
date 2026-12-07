@@ -254,6 +254,25 @@ Further hardening is underway; this section will say more as it lands.
 
 ## Recent fixes worth pulling
 
+**2026-12-06 — ⛔ if you run this over stdio on Windows, pull this one.** A stdio server could
+die **before answering `initialize`**, and the client would show no error at all — just a tool
+list with no Membot tools in it. ⚠ That is the worst shape a failure can take: nothing to search
+for, and the natural conclusion is *"my config is wrong."*
+
+The cause was in our own startup line. `fastmcp` prints a Rich banner when stdio starts; Rich
+inspects **what stderr is** and on Windows may pick its legacy renderer, which drives the Win32
+console API. A client that hands the child a handle that is not a real console makes that write
+fail with `OSError: [Errno 22]`, and the process dies mid-handshake.
+
+⇒ Fixed with `mcp.run(transport="stdio", show_banner=False)`. ⭐ And the reason is not "work
+around a Windows bug": **on stdio the client is a program.** A decorative banner has no audience,
+so it is pure risk. On HTTP a person is looking at a terminal and the banner stays.
+
+⚠ **It depends on the handle the parent supplies, so it fails for some clients and not others** —
+which is why it survived this long. ⓘ It was never a corrupted protocol channel: the banner went
+to stderr, so framing was always clean. Found by ChatGPT Codex, which could not see a single tool
+and then diagnosed its own traceback.
+
 **2026-12-06 — a stale mount holding unsaved work now has a way out that keeps the work.**
 
 ⛔ Two doors, and both of them lost it. A save back over the mounted cart is **refused** while

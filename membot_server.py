@@ -13258,6 +13258,39 @@ if __name__ == "__main__":
             log.info("Public server mode: write operations blocked")
 
     if args.transport == "stdio":
-        mcp.run(transport="stdio")
+        # ⛔⛔ show_banner=False IS NOT COSMETIC. It is the difference between a
+        #   working stdio server and one that cannot complete a handshake.
+        #
+        # Found 2026-12-06 by ChatGPT Codex, which could not see any Membot tool
+        # and then diagnosed its own failure from the traceback:
+        #
+        #     run_stdio_async -> log_server_banner -> console.print
+        #       -> rich _write_buffer -> legacy_windows_render
+        #       -> LegacyWindowsTerm.write_text -> OSError: [Errno 22]
+        #
+        #   ⇒ fastmcp prints a Rich banner at stdio startup. Rich inspects what
+        #     stderr IS and, on Windows, may choose `legacy_windows_render`,
+        #     which drives the Win32 console API. Under a client that hands the
+        #     child a handle that is not a real console, that write fails and
+        #     the server dies BEFORE answering `initialize`. The client reports
+        #     "handshaking with MCP server failed: connection closed" and simply
+        #     omits every tool -- no error the user can see.
+        #
+        # ⚠ IT IS NOT A CORRUPTED CHANNEL. fastmcp uses Console(stderr=True), so
+        #   the banner never touched stdout and the protocol framing was always
+        #   clean. This is a CRASH in some Windows console environments, not a
+        #   protocol fault -- worth stating, because the obvious guess is wrong.
+        #
+        # ⚠ AND IT IS WHY A PIPED SMOKE TEST PASSES. With stderr on a pipe Rich
+        #   renders plainly and never reaches the Win32 path. ⇒ A harness that
+        #   supplies its own pipes has substituted the very thing under test.
+        #   See tests and codex-testbed/smoke-test-stdio.py, which proved the
+        #   confinement and could not have caught this.
+        #
+        # ⇒ The right scope is stdio ONLY, and the reason is not "avoid a
+        #   Windows bug". On stdio the client is a PROGRAM: a decorative banner
+        #   has no audience, nothing reads it, so it is pure risk. On HTTP the
+        #   banner has a person in a terminal looking at it and stays.
+        mcp.run(transport="stdio", show_banner=False)
     else:
         mcp.run(transport=args.transport, host=args.host, port=args.port)

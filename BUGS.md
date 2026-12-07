@@ -142,6 +142,59 @@ would have reported an empty memory while a handoff sat in the cart. Fixed 2026-
 
 ## Closed
 
+### A · A stdio server could die before answering `initialize`, and the client showed no error
+**Reported:** 2026-12-06 19:55. **Found by ChatGPT Codex**, which could not see a single Membot
+tool and then diagnosed its own failure from the traceback. **Fixed:** same evening.
+
+**Symptom, from the client's side:** `handshaking with MCP server failed: connection closed:
+initialize response`, and then **every Membot tool simply absent from the session.** ⛔ No error
+a user would see — the tool list is just short. ⚠ That is the worst shape a failure can take:
+nothing to search for, and the obvious conclusion is "the config is wrong."
+
+**Cause**, and it is in our own startup line, not in the client:
+
+```
+run_stdio_async -> log_server_banner -> console.print
+  -> rich _write_buffer -> legacy_windows_render
+  -> LegacyWindowsTerm.write_text -> OSError: [Errno 22] Invalid argument
+```
+
+⇒ `fastmcp` prints a Rich banner at stdio startup. Rich inspects **what stderr is** and on
+Windows may choose `legacy_windows_render`, which drives the **Win32 console API**. A client that
+hands the child a handle which is not a real console makes that write fail, and the server dies
+**before** answering `initialize`.
+
+⚠ **It was NOT a corrupted protocol channel**, which is the obvious guess and is wrong:
+`fastmcp` uses `Console(stderr=True)`, so the banner never touched stdout and framing was always
+clean. This was a **crash** in some Windows console environments.
+
+**Fix:** `mcp.run(transport="stdio", show_banner=False)` — stdio only.
+⭐ And the reason is not "work around a Windows bug": **on stdio the client is a PROGRAM.** A
+decorative banner has no audience, nothing reads it, so it is pure risk. On HTTP a person is
+looking at a terminal and the banner stays.
+
+### ⛔⛔ WHY NEITHER OUR TESTS NOR OUR OWN DOCUMENTED RULE CAUGHT IT
+
+- **`CONNECT.md`, written the same day, states the rule:** *"on stdio, stdout IS the MCP channel
+  — a launcher must print nothing to it."* ⇒ We audited the **launcher** and never asked whether
+  the **server** obeyed it. The rule was right and applied one layer too high.
+- ⭐⭐ **`codex-testbed/smoke-test-stdio.py` could not have caught it.** It spawns with
+  `capture_output=True`, so stderr is a **pipe**; Rich then renders plainly and never reaches the
+  Win32 path. ⇒ **A harness that supplies its own pipes has substituted the very thing under
+  test.** The environment was part of the subject, and the test replaced it with a friendlier one.
+- ⓘ And the banner was degrading that test invisibly: before the fix it returned **1 JSON line
+  and no answer to `tools/call`**; after, **4 lines and a full pass**. We had explained the
+  missing answer as "the harness closes stdin on EOF." That explanation was wrong.
+
+⭐ **What made the diagnosis possible at all:** the Codex launcher writes its traceback to a file
+— *"keep a local diagnostic even when a client hides startup stderr."* Our own `.cmd` sent
+diagnostics to stderr, and **Codex Desktop swallows startup stderr**, so the one place we chose
+was the one place nobody could read. ⇒ A launcher should persist its own failure to disk.
+
+⚠ **Scope: every Windows client that spawns this server over stdio** — Claude Desktop, OpenClaw,
+anything in the fleet on a Windows box. It depends on the console handle the parent supplies, so
+it fails for some clients and not others, which is why it survived this long.
+
 ### A · `mount_cartridge` and `unmount` destroyed unsaved work with no guard
 **Reported:** 2026-12-06 11:10, while building `rescue_unsaved`. **Found by** Dennis Palatov's
 correction of our `stale_mount` advice the same morning, then verified in the source rather than
