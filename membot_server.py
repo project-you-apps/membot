@@ -82,7 +82,11 @@ log = logging.getLogger("membot")
 # as it always was. Set MEMBOT_DATA_DIR when the code is a read-only copy (for example one deployed for an
 # account that does not own it): the code directory is then only read, and cartridges that ship with it are
 # still found there.
-DATA_DIR = os.environ.get("MEMBOT_DATA_DIR", "").strip() or os.path.dirname(os.path.abspath(__file__))
+# ⚠ A relative value is taken from where the server was started, ONCE, here: it does not move with
+#   a later chdir. (Fleet `1e154b1`, from legion's review of #15.) BASE_DIR is defined once.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_DATA_DIR_SET = bool(os.environ.get("MEMBOT_DATA_DIR", "").strip())
+DATA_DIR = os.path.abspath(os.environ["MEMBOT_DATA_DIR"].strip()) if _DATA_DIR_SET else BASE_DIR
 os.makedirs(DATA_DIR, exist_ok=True)
 
 # Also log to file for post-mortem debugging
@@ -95,7 +99,6 @@ _file_handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", "%H:%M
 log.addHandler(_file_handler)
 
 # --- Config ---
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # ⚠ ADAPTATION, not a disagreement: `CARTRIDGE_DIRS` lives in `cart_io.py` here, because the
 #   read path was split out of this module on 2026-08-01 so that `multi_cart.mount()` would
 #   stop dragging `fastmcp` into it. The fleet's copy still defines the list in this file.
@@ -1370,20 +1373,78 @@ def redaction_log_path():
     return os.path.join(default_save_dir(), redact.DEFAULT_LOG_NAME)
 
 
-def mempack_cache_dir() -> str:
-    """The local Mempack cache directory, created owner-only on first use.
+def _private_dir(path):
+    """Make `path` a directory only this account can enter, or refuse to start.
 
-    ⚠ Chmods an existing directory as well as a new one -- see note 2 above.
+    ⭐⭐ THE FLEET'S, TAKEN OVER MINE, and the reasons are worth keeping because my version
+      looked equivalent and was not. `dp-web4` / seat `sprout-claude`, membot `58c6b77`,
+      from a review finding on #16.
+
+    `makedirs(mode=0o700, exist_ok=True)` leaves a directory that is already there as it is,
+    so one made earlier with wider permissions would stay open to other accounts. A real
+    directory this account owns is closed to 0700 here. A link, something that is not a
+    directory, or a directory owned by ANOTHER ACCOUNT is refused and left untouched: it may
+    be someone else's data.
+
+    ⛔⛔ WHAT MY OWN VERSION GOT WRONG, 2026-12-07, written down because the shape repeats.
+      I found the `exist_ok` trap independently and then fixed it with
+      `os.chmod(path, 0o700)` — which re-resolves the path, follows a link, and tries to
+      modify a directory I never checked I own. `/tmp` is world-writable with the sticky
+      bit, so any account can create the cache directory first. My chmod would then fail
+      with EPERM, I SWALLOWED IT TO A DEBUG LOG, and the server carried on writing users'
+      cartridge contents into a directory another account owns and still controls.
+      ⇒ Worse than the bug I was fixing. The version below opens the directory with
+        O_NOFOLLOW and acts on the FILE DESCRIPTOR, compares `st_uid` to `geteuid()`, and
+        RAISES rather than continuing.
+      ⭐ The lesson is the same one as the original escape: I fixed the direction I was
+        looking at — make new directories private — and never asked the adversarial
+        question, WHAT IF IT ALREADY EXISTS AND IS NOT MINE?
+
+    ⚠ OUR ADDITION, and the one thing their version cannot do: POSIX modes, `O_DIRECTORY`,
+      `geteuid` and `fchmod` do not exist on Windows, where their code raises AttributeError
+      before it can protect anything. The fleet is Linux; we ship to Windows desktops. There
+      the per-account separation is already supplied by the path itself — a user-profile
+      `%TEMP%` or a DATA_DIR the operator named — so the directory is simply created.
+      ⇒ Worth sending back to them rather than keeping as a local patch.
     """
-    d = os.path.join(tempfile.gettempdir(), "mempack_cache")
-    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    if os.name == "nt" or not hasattr(os, "geteuid"):
+        return path
     try:
-        os.chmod(d, 0o700)
-    except OSError as e:                               # noqa: BLE001
-        # Windows ignores most of the POSIX mode, and a read-only mount would
-        # refuse. Neither is a reason to fail a mount; the directory is a cache.
-        log.debug("mempack cache: chmod 0700 not applied to %s: %s", d, e)
-    return d
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as e:
+        raise RuntimeError(f"{path} must be a real directory, not a link or a file ({e.strerror}); "
+                           f"move it aside or name another MEMBOT_DATA_DIR") from None
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid():
+            raise RuntimeError(f"{path} is owned by uid {st.st_uid}, not by this account "
+                               f"(uid {os.geteuid()}); it is left as it is. Move it aside or "
+                               f"name another MEMBOT_DATA_DIR")
+        if st.st_mode & 0o777 != 0o700:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    return path
+
+
+# The Mempack cache holds users' cartridge contents. With MEMBOT_DATA_DIR set it is under that
+# directory and closed to other accounts: /tmp/mempack_cache is one path for every server on the
+# machine, so a second account's server could read what the first cached and could write nothing of
+# its own there (legion on membot #15). Unset, it is where it always was.
+#
+# ⚠ VERBATIM FROM THE FLEET, INCLUDING THE "/tmp" DEFAULT, and that is a deliberate choice rather
+#   than an oversight on our part. On Windows "/tmp" is not a temp directory -- it resolves against
+#   the current drive -- so `tempfile.gettempdir()` would be better there. But their
+#   `tests/test_data_dir.py` pins the unset case to exactly this path, and a local deviation is the
+#   divergence we are trying to end. ⇒ Keep their semantics, propose the platform fix UPSTREAM.
+#   ⓘ Not a security issue in our use: the unset case is single-user desktops, and the multi-account
+#     case is exactly the one MEMBOT_DATA_DIR covers.
+if _DATA_DIR_SET:
+    MEMPACK_CACHE_DIR = _private_dir(os.path.join(DATA_DIR, "mempack_cache"))
+else:
+    MEMPACK_CACHE_DIR = os.path.join("/tmp", "mempack_cache")
+    os.makedirs(MEMPACK_CACHE_DIR, exist_ok=True)
 
 
 def _supabase_available() -> bool:
@@ -1804,7 +1865,7 @@ def find_mempacks(owner_id: str | None = None) -> list[dict]:
         owner_id: Supabase user UUID. If None, returns all Mempacks (admin/debug).
 
     Returns: list of dicts shaped to match the previous filesystem walker:
-      name, path (eventual local cache path under mempack_cache_dir()), owner_id,
+      name, path (eventual local cache path under MEMPACK_CACHE_DIR), owner_id,
       format, size_mb, has_manifest. Plus new fields: mempack_id, storage_status,
       cart_type, pattern_count.
     """
@@ -1840,7 +1901,7 @@ def find_mempacks(owner_id: str | None = None) -> list[dict]:
         manifest = row.get("manifest") or {}
         results.append({
             "name":           row["name"],
-            "path":           os.path.join(mempack_cache_dir(), f"{mempack_id}.cart.npz"),
+            "path":           os.path.join(MEMPACK_CACHE_DIR, f"{mempack_id}.cart.npz"),
             "owner_id":       row["user_id"],
             "format":         "npz",
             "size_mb":        round(size_bytes / (1024 * 1024), 2),
@@ -1950,7 +2011,7 @@ def _mempack_persist_new_pattern(state: dict, new_text: str, new_emb: np.ndarray
 
     # 6. Update the local cache file so subsequent mounts in this same droplet
     # session pick up the new state without a Supabase fetch round-trip.
-    cache_path = os.path.join(mempack_cache_dir(), f"{mempack_id}.cart.npz")
+    cache_path = os.path.join(MEMPACK_CACHE_DIR, f"{mempack_id}.cart.npz")
     try:
         with open(cache_path, "wb") as f:
             f.write(blob_bytes)
@@ -2071,7 +2132,7 @@ def _mempack_persist_pattern_update(
     sbs.update_mempack_metadata(**metadata_kwargs)
 
     # 6. Refresh local cache so subsequent same-droplet mounts skip the round-trip
-    cache_path = os.path.join(mempack_cache_dir(), f"{mempack_id}.cart.npz")
+    cache_path = os.path.join(MEMPACK_CACHE_DIR, f"{mempack_id}.cart.npz")
     try:
         with open(cache_path, "wb") as f:
             f.write(blob_bytes)
@@ -11861,7 +11922,7 @@ def _mempack_load_for_mutation(mempack_id: str) -> tuple[dict, str, np.ndarray, 
         raise ValueError(
             f"Mempack {mempack_id} not ready (status={mp.get('storage_status')})"
         )
-    cache_path = os.path.join(mempack_cache_dir(), f"{mempack_id}.cart.npz")
+    cache_path = os.path.join(MEMPACK_CACHE_DIR, f"{mempack_id}.cart.npz")
     pseudo = {
         "owner_id":   mp["user_id"],
         "name":       mp["name"],

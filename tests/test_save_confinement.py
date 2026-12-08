@@ -496,51 +496,57 @@ class NonCartWriteDestinationCase(unittest.TestCase):
     def test_23_mempack_cache_is_NOT_inside_the_cartridge_dirs(self):
         """⛔⛔ THE ARM THAT MATTERS MOST HERE, and it guards a fix, not a bug.
 
-        The audit's first instinct was to move the Mempack cache under
+        The write audit's first instinct was to move the Mempack cache under
         `CARTRIDGE_DIRS[0]` along with everything else. ⇒ That would have been a
-        WORSE bug than the escape: `find_cartridges()` scans that folder, so every
-        cached Mempack would have appeared as a mountable local cart -- one owner's
-        Mempack in another owner's cart list.
+        WORSE bug than the escape: `find_cartridges()` scans those directories, so
+        every cached Mempack would have appeared as a mountable local cart -- one
+        owner's Mempack in another owner's cart list.
 
         ⭐ Caught only because the session cart still held the 2026-05-14 decision
           that this directory is a throwaway cache of a Supabase blob. The
           authoritative copy is Postgres under RLS; this is scratch space.
+
+        ⚠ TESTED IN A SUBPROCESS, because `MEMPACK_CACHE_DIR` and `CARTRIDGE_DIRS`
+          are both fixed AT IMPORT. Patching this process's globals would prove
+          nothing about either. The technique is the fleet's, from
+          `tests/test_data_dir.py`: *"The paths are fixed at import, so every
+          environment runs in a fresh interpreter."*
+        ⓘ Run with MEMBOT_DATA_DIR set, which is the configuration where the two
+          could plausibly collide -- both derive from DATA_DIR.
         """
-        cache = mb.mempack_cache_dir()
-        sandbox = os.path.abspath(self.sandbox) + os.sep
-        self.assertFalse(os.path.abspath(cache).startswith(sandbox),
-                         "the Mempack cache is inside CARTRIDGE_DIRS, so "
-                         "find_cartridges() will list cached Mempacks as carts")
-        for d in mb.CARTRIDGE_DIRS:
+        import json
+        import subprocess
+        membot_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        probe = (
+            "import json, sys; sys.path.insert(0, %r); import membot_server as m; "
+            "print(json.dumps({'cache': m.MEMPACK_CACHE_DIR, 'dirs': m.CARTRIDGE_DIRS}))"
+            % membot_dir
+        )
+        env = dict(os.environ, MEMBOT_DATA_DIR=os.path.join(self.tmp, "state"))
+        env.pop("MEMBOT_CARTRIDGE_DIRS", None)
+        out = subprocess.run([sys.executable, "-c", probe], capture_output=True,
+                             text=True, env=env, cwd=membot_dir)
+        self.assertEqual(0, out.returncode, out.stderr[-400:])
+        d = json.loads(out.stdout.strip().splitlines()[-1])
+
+        cache = os.path.abspath(d["cache"])
+        self.assertTrue(d["dirs"], "no cartridge directories at all")
+        for entry in d["dirs"]:
             self.assertFalse(
-                os.path.abspath(cache).startswith(os.path.abspath(d) + os.sep),
-                f"Mempack cache sits inside a scanned cartridge dir: {d}")
+                cache.startswith(os.path.abspath(entry) + os.sep),
+                f"the Mempack cache sits inside a SCANNED cartridge directory "
+                f"({entry}), so find_cartridges() will list cached Mempacks as "
+                f"mountable carts")
+        self.assertNotEqual(cache, os.path.abspath(d["dirs"][0]))
 
-    def test_24_mempack_cache_is_portable_and_lazy(self):
-        """⚠ Was a hardcoded "/tmp", which is not a temp directory on Windows --
-        it resolves against the current drive."""
-        cache = mb.mempack_cache_dir()
-        self.assertTrue(
-            os.path.abspath(cache).startswith(
-                os.path.abspath(tempfile.gettempdir())),
-            f"cache not under the platform temp dir: {cache}")
-        self.assertTrue(os.path.isdir(cache), "not created on first call")
-        # Idempotent: a second call must not raise on an existing directory.
-        self.assertEqual(cache, mb.mempack_cache_dir())
-
-    @unittest.skipIf(os.name == "nt",
-                     "POSIX modes are not applied on Windows; %TEMP% is already "
-                     "per-user there, so the isolation comes from the path")
-    def test_25_mempack_cache_is_owner_only_on_posix(self):
-        """⛔ `exist_ok=True` does NOT chmod a directory that already exists, so
-        the fix has to REPAIR a world-readable one left by an earlier run. This
-        arm creates the bad state deliberately and checks it is repaired."""
-        import stat
-        cache = mb.mempack_cache_dir()
-        os.chmod(cache, 0o755)                       # the pre-fix state
-        cache = mb.mempack_cache_dir()               # must repair it
-        mode = stat.S_IMODE(os.stat(cache).st_mode)
-        self.assertEqual(mode, 0o700, f"mode is {oct(mode)}, not 0o700")
+    # ⓘ The former arms 24 (portability/laziness) and 25 (owner-only mode) are GONE on
+    #   purpose, not lost. The Mempack cache is now created at import by the fleet's
+    #   `_private_dir`, and its permission and refusal behaviour is asserted by
+    #   `tests/test_data_dir.py` -- THEIR file, taken verbatim. ⛔ Asserting the same
+    #   property in two places is how two copies of a project drift apart; one of them
+    #   gets updated and the other starts lying. The invariant kept above (arm 23) is the
+    #   one their suite does NOT cover: the cache must stay outside every SCANNED
+    #   cartridge directory, which is our near-regression, not theirs.
 
     # -- helper ------------------------------------------------------------
 
