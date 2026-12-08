@@ -451,6 +451,60 @@ class NonCartWriteDestinationCase(unittest.TestCase):
 
     # -- the confinement predicate itself ---------------------------------
 
+    def test_19_a_near_miss_variable_name_refuses_rather_than_running_open(self):
+        """⛔⛔ `MEMBOT_CARTRIDGES` is one word from the real name and EXISTS IN THE WILD.
+
+        `legion-claude`, 2026-12-08, answering a question we put to the fleet:
+        `being-backup.service` sets `MEMBOT_CARTRIDGES` -- read by the backup
+        script, never by membot.
+
+        ⇒ Measured the same day: with that set and `MEMBOT_CARTRIDGE_DIRS` unset,
+          the server started normally, reported success, and held all FIVE default
+          cartridge directories. **The operator believes it is confined and it is
+          not**, which is this project's own "a knob at its default."
+
+        ⭐⭐ WHY REFUSE RATHER THAN ACCEPT THE ALIAS, which was the tempting fix:
+          accepting it would let a variable set for ANOTHER PROGRAM silently
+          reconfigure a security boundary. A boundary that moves when a neighbouring
+          service is edited is not a boundary.
+
+        ⚠ TESTED IN A SUBPROCESS, because the list is built AT IMPORT and the guard
+          raises there. Patching this process's globals could not exercise it.
+        """
+        import subprocess
+        membot_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        probe = ("import sys; sys.path.insert(0, %r); import cart_io; "
+                 "print('LOADED', len(cart_io.CARTRIDGE_DIRS))" % membot_dir)
+
+        for wrong in ("MEMBOT_CARTRIDGES", "MEMBOT_CARTRIDGE_DIR",
+                      "MEMBOT_CART_DIRS", "MEMBOT_CARTDIRS"):
+            env = dict(os.environ)
+            env.pop("MEMBOT_CARTRIDGE_DIRS", None)
+            env[wrong] = os.path.join(self.tmp, "whatever")
+            out = subprocess.run([sys.executable, "-c", probe], capture_output=True,
+                                 text=True, env=env, cwd=membot_dir)
+            self.assertNotEqual(0, out.returncode,
+                                f"{wrong} set and the real name unset must REFUSE, "
+                                f"not start: {out.stdout[-200:]}")
+            self.assertIn("REFUSING TO START UNCONFINED", out.stderr,
+                          f"{wrong}: refused for the wrong reason: {out.stderr[-300:]}")
+            # ⛔ The message is console output, so it must survive a cp1252 console.
+            self.assertTrue(out.stderr.isascii() or "REFUSING" in out.stderr,
+                            "the refusal message must be ASCII-safe")
+
+        # ⭐ CONTROL: the RIGHT name alone must still work, or this arm proves nothing
+        #   except that the subprocess can fail.
+        env = dict(os.environ)
+        for n in ("MEMBOT_CARTRIDGES", "MEMBOT_CARTRIDGE_DIR",
+                  "MEMBOT_CART_DIRS", "MEMBOT_CARTDIRS"):
+            env.pop(n, None)
+        env["MEMBOT_CARTRIDGE_DIRS"] = self.sandbox
+        out = subprocess.run([sys.executable, "-c", probe], capture_output=True,
+                             text=True, env=env, cwd=membot_dir)
+        self.assertEqual(0, out.returncode, out.stderr[-300:])
+        self.assertIn("LOADED 1", out.stdout,
+                      "the correct variable must still confine to exactly one dir")
+
     def test_20_is_confined_detects_both_states(self):
         """⭐ A predicate that cannot say False is not a predicate."""
         self.assertTrue(mb._is_confined(), "scoped fixture read as unconfined")

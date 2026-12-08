@@ -186,7 +186,54 @@ def _manifest_too_big(man_path: str, man_bytes: int):
 # turned out to have write access to all 53 carts on it, two of them a client's.
 # The fix for that is not a rule asking it politely; it is an instance that
 # cannot see them.
+# ⛔⛔ A NEAR-MISS NAME IS WORSE THAN NO NAME, and this one is not hypothetical.
+#
+# `legion-claude` reported on 2026-12-08, answering a question we asked the fleet, that
+# `being-backup.service` on that machine sets **`MEMBOT_CARTRIDGES`** -- read by the backup
+# script, not by membot. One word away from the variable below.
+#
+# ⇒ Measured here the same day: with `MEMBOT_CARTRIDGES` set and `MEMBOT_CARTRIDGE_DIRS`
+#   unset, the server starts normally, reports success, and `CARTRIDGE_DIRS` holds all FIVE
+#   default directories. **The operator believes the instance is confined and it is not**,
+#   and nothing anywhere says so. That is this project's own "a knob at its default."
+#
+# ⭐⭐ AND WHY WE REFUSE RATHER THAN ACCEPT IT AS AN ALIAS, which was the tempting fix.
+#   Accepting it would let a variable set for ANOTHER PROGRAM silently reconfigure a
+#   security boundary: any membot inheriting that unit's environment on Legion would become
+#   confined to the backup script's folder, because of a name someone else chose for an
+#   unrelated purpose. ⇒ A boundary that moves when a neighbouring service is edited is not
+#   a boundary. Refusing is louder, and loud is the whole point.
+#   ⓘ It also stops the alias list from growing: two accepted spellings invite a third.
+#
+# ⚠ DELIBERATELY NOT EXTENDED TO `MEMBOT_DATA_DIR`. A typo there is not dangerous -- writes
+#   fall back to beside the code, which is the long-standing default and is visible. This
+#   check guards the SECURITY boundary, where the failure is silent.
+_CART_DIR_NEAR_MISSES = (
+    "MEMBOT_CARTRIDGES",        # real, on Legion, for being-backup.service
+    "MEMBOT_CARTRIDGE_DIR",     # singular
+    "MEMBOT_CART_DIRS",
+    "MEMBOT_CARTDIRS",
+)
+
 _ENV_CART_DIRS = os.environ.get("MEMBOT_CARTRIDGE_DIRS", "").strip()
+if not _ENV_CART_DIRS:
+    _wrong = [n for n in _CART_DIR_NEAR_MISSES if os.environ.get(n, "").strip()]
+    if _wrong:
+        raise RuntimeError(
+            "REFUSING TO START UNCONFINED. " + ", ".join(_wrong) + " is set and "
+            "MEMBOT_CARTRIDGE_DIRS is not.\n"
+            "  The variable that confines this server is MEMBOT_CARTRIDGE_DIRS (plural "
+            "DIRS).\n"
+            "  Had this been allowed to continue, every cartridge directory on this machine "
+            "would be readable and writable by this instance, and nothing would have said "
+            "so.\n"
+            # ⛔ ASCII ONLY in this message. It goes to a console, and a cp1252 console
+            #   raises UnicodeEncodeError on our marker glyphs -- which would replace a
+            #   clear security refusal with an encoding traceback. Measured: the first
+            #   draft of this very message printed "\\u21d2" instead of the arrow.
+            "  -> Rename the variable, or unset it if it belongs to another program "
+            "(MEMBOT_CARTRIDGES is the backup script's on fleet machines).")
+
 if _ENV_CART_DIRS:
     CARTRIDGE_DIRS = [os.path.abspath(p.strip())
                       for p in _ENV_CART_DIRS.split(os.pathsep) if p.strip()]
