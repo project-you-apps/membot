@@ -2711,6 +2711,12 @@ def _v1_match(entry: dict, state: dict, ingested_at: str | None) -> dict:
             "cosine": sig.get("cosine"),
             "hamming": sig.get("hamming"),
             "lexical": sig.get("keyword_boost"),
+            # ⭐ The real sparse signal, weighted by inverse document frequency.
+            #   `lexical` stays beside it rather than being replaced: a consumer
+            #   asked for that field by name and reads it with an automated
+            #   check, so removing it would be a breaking change dressed as an
+            #   improvement.
+            "bm25": sig.get("bm25"),
             "recency": sig.get("recency"),
             "base": sig.get("base"),
         },
@@ -2742,22 +2748,46 @@ def _cart_ingested_at(state: dict) -> str | None:
 
 
 # `rank_by` values the engine can actually order by today.
-# ⛔ `lexical` is DELIBERATELY ABSENT, not forgotten. SPEC §3.2 lists it as a fourth
-# option and it needs BM25, which was agreed on 2026-11-14 to be held until after
-# the demo. Accepting the word and ranking by something else would be worse than
-# refusing it: the caller would believe compliance search was lexical when it was
-# semantic. ⇒ Add it to this set in the same commit that lands BM25.
-_RANK_BY_SUPPORTED = frozenset({"blend", "cosine", "hamming"})
+#
+# ⭐ `bm25` ADDED 2026-12-11, when BM25 landed as a reported signal.
+#
+# ⛔⛔ `lexical` IS STILL ABSENT, AND THE REASON CHANGED. The note that used to sit
+# here said "add it in the same commit that lands BM25" -- that instruction is now
+# SUPERSEDED, by Andy's ruling of 2026-12-11, and the old reasoning was wrong in a
+# way worth recording rather than deleting:
+#
+#   It conflated "we have no sparse channel" with "lexical is unavailable." Those
+#   are different claims. We now HAVE a sparse channel, and it is `bm25`. What
+#   `lexical` names is the OLD keyword signal -- `min(hits * 0.03, 0.12)` -- and
+#   BM25 existing does not make a capped hit count a sane ordering:
+#     · it saturates at four hits, so 5 hits and 50 hits tie exactly;
+#     · it has no IDF, so a control ID weighs the same as "the" (measured
+#       2026-12-11: 0.0300 against 0.0300, versus 8.419 against 0.005 under BM25);
+#     · its scale depends on the query's term count, so it is not comparable
+#       across queries -- which the /v1 contract already says out loud.
+#
+# ⇒ Offering it would be offering an option we would immediately advise against.
+#   The promise in the old comment was that a real sparse ranking would arrive.
+#   It has; it is spelled `bm25`.
+_RANK_BY_SUPPORTED = frozenset({"blend", "cosine", "hamming", "bm25"})
 
 
 def _rank_by_error(value: str) -> str:
     """Say why a rank_by was refused, distinguishing 'not yet' from 'never'."""
     if value == "lexical":
-        return ("rank_by='lexical' needs BM25, which is not built yet. It is on the "
-                "build list and was deliberately held until after the demo -- this "
-                "endpoint refuses it rather than silently ranking by 'blend'.")
+        # ⛔ This used to say BM25 "is not built yet." As of 2026-12-11 it is, so
+        #   that sentence would now be a false promise -- worse than a blunt
+        #   refusal, because it tells the caller to wait for something that has
+        #   already happened under a different name.
+        return ("rank_by='lexical' is not supported, and will not be. 'lexical' is "
+                "our capped keyword hit count: it saturates at four hits, carries no "
+                "term weighting, and its scale depends on the query, so it cannot be "
+                "compared across queries. ⇒ Use rank_by='bm25', which is the real "
+                "sparse ranking and is weighted by inverse document frequency. The "
+                "'lexical' value is still reported in `signals` for continuity.")
     return (f"rank_by={value!r} is not a supported ranking. Use 'blend' (the "
-            f"cosine/hamming blend plus keyword boost), 'cosine', or 'hamming'.")
+            f"cosine/hamming blend plus keyword boost), 'cosine', 'hamming', or "
+            f"'bm25' (weighted sparse; see `scoring.bm25_*` to recompute it).")
 
 
 def _signal_component(arr, i):
@@ -2773,7 +2803,57 @@ def _signal_component(arr, i):
     return round(float(arr[i]), 6)
 
 
-def _signals_for(i, base_score, keyword_boost, recency_mult, sig_cosine, sig_hamming):
+import bm25 as _bm25  # BM25 as a reported signal; see bm25.py's module docstring
+
+
+def _bm25_stats_for(state: dict) -> dict:
+    """This cart's BM25 corpus statistics, computed once and cached on the state.
+
+    ⛔ MEASURED, NOT ASSUMED: the corpus pass costs **255 ms** on 4,213 passages of
+      ~300 words, against a search that runs in ~41 ms. ⇒ Recomputing per call
+      would make search six times slower, so the cache is not an optimization, it
+      is the difference between shipping this and not.
+
+    ⭐ THE CACHE KEY REUSES `cart_generation` RATHER THAN INVENTING A FINGERPRINT.
+      Generation is already the server's canonical "has this cart changed" signal
+      and is already trusted to refuse a stale SAVE (`cart_generation.
+      assert_writable`). A second, weaker freshness check living beside it is how
+      the two end up disagreeing. ⇒ `len(texts)` is in the key as well, because an
+      in-memory `memory_store` appends without touching the file's generation.
+
+    ⚠ THE ONE GAP, STATED RATHER THAN HIDDEN: an in-memory edit that REPLACES a
+      passage without changing the passage count would leave `df` stale until the
+      next save bumps the generation. ⭐ It is detectable rather than silent --
+      `scoring.bm25_N` is the N the stats were built over, and the coverage line
+      already reports `searched`. A caller comparing them sees a disagreement.
+      ⇒ Closing it fully would mean hashing the texts on every search (~8 ms at
+        that corpus size), which is a trade worth making only if the gap is ever
+        observed rather than imagined.
+
+    ⚠ `truncated` marks a split cart, where only snippets are resident, so the
+      statistics describe snippets. Reported as `bm25_over_snippets`.
+    """
+    texts = state.get("texts") or []
+    key = (state.get("cartridge_name"), state.get("cart_generation"), len(texts))
+    if state.get("_bm25_key") != key:
+        # ⛔⛔ THE KEY IS `is_split_cart`. A first draft read `snippets_only` or
+        #   `is_split` -- NEITHER EXISTS. `snippets_only` appeared exactly once in
+        #   this file, on this line, because I invented it; the real flag is
+        #   `is_split_cart` and it is used in nine other places.
+        #   ⇒ `bm25_over_snippets` would therefore have reported False forever,
+        #     INCLUDING on the split carts it exists to flag. A field that cannot
+        #     be true is worse than a missing one: a reader treats it as a cleared
+        #     check. Same shape as a check that reads identical in both states.
+        #   ⭐ Found by grepping which key the rest of the file uses rather than
+        #     by trusting the name I had reached for.
+        state["_bm25_stats"] = _bm25.corpus_stats(
+            texts, truncated=bool(state.get("is_split_cart")))
+        state["_bm25_key"] = key
+    return state["_bm25_stats"]
+
+
+def _signals_for(i, base_score, keyword_boost, recency_mult, sig_cosine, sig_hamming,
+                 bm25_score=None):
     """The `signals` block for one search result.
 
     `score` is reconstructible from these, which is the point -- a signal you
@@ -2793,11 +2873,23 @@ def _signals_for(i, base_score, keyword_boost, recency_mult, sig_cosine, sig_ham
     NOTE: `base` is reported directly rather than left to be re-derived, because the
     second and third cases above are NOT distinguishable from the blend formula
     alone -- a caller applying it blindly to a null component would be wrong.
+
+    ⭐⭐ `bm25` IS THE ONE SIGNAL HERE THAT DOES NOT PRODUCE `score`, deliberately.
+      The formula above is unchanged by it, and `rank_by="bm25"` is the only way it
+      affects anything. ⇒ So the warrant that justifies the others -- "check it
+      against the number it produced" -- cannot justify this one, and a different
+      warrant is supplied instead: it is RECOMPUTABLE. `scoring` carries `bm25_k1`,
+      `bm25_b`, `bm25_avgdl`, `bm25_N` and the tokenizer version, which is
+      everything a second party needs to derive it from the passage text.
+      ⛔ If that block ever stops being returned, this signal becomes decoration.
     """
     return {
         "cosine": _signal_component(sig_cosine, i),
         "hamming": _signal_component(sig_hamming, i),
         "keyword_boost": round(keyword_boost, 6),
+        # ⚠ Raw, unbounded, NOT comparable across queries -- same caveat as the
+        #   keyword signal, which `lexical` already carries in the /v1 contract.
+        "bm25": round(bm25_score, 6) if bm25_score is not None else None,
         "recency": round(recency_mult, 6) if recency_mult is not None else None,
         "base": round(base_score, 6),
     }
@@ -3021,6 +3113,43 @@ async def _search_impl(request: Request, envelope: str = "api") -> JSONResponse:
         candidate_k = min(max(top_k * 4, 20), len(scores))
         candidate_idx = np.argsort(scores)[-candidate_k:][::-1]
 
+        # ⭐⭐⭐ THE CANDIDATE POOL IS SEMANTIC, AND THAT QUIETLY CAPPED EVERY
+        #   `rank_by`. `argsort(scores)` is the dense blend, so the twenty or so
+        #   candidates above are the passages the EMBEDDER liked. Reordering them
+        #   by BM25 is not BM25 retrieval: a passage carrying the exact query term
+        #   but sitting outside that shortlist could never be returned, which is
+        #   the one failure a sparse channel exists to fix.
+        # ⇒ So when the caller asks to rank by bm25, the pool is WIDENED with the
+        #   best BM25 matches across the whole cartridge before anything is
+        #   scored. Union, not replacement: the dense candidates stay, because a
+        #   semantically right passage that happens to share no query term is
+        #   still a good answer and dropping it would trade one blindness for
+        #   another.
+        # ⚠ Only when asked for. On the default `blend` the pool is untouched, so
+        #   existing callers see exactly the ordering they saw before.
+        # ⛔ `top_matches` returns [] when the cartridge exceeded the in-memory
+        #   index budget, and `scoring.bm25_full_corpus` reports which case this
+        #   was. A narrowed answer that looks complete is the failure being fixed
+        #   here; it must not be reintroduced one level down.
+        # ⛔⛔ AND THE SEMANTIC FLOOR BELOW WOULD HAVE THROWN THEM STRAIGHT BACK
+        #   OUT. The scoring loop opens with `if base_score < 0.05: continue`, and
+        #   a passage admitted FOR its exact-term match is, by definition, one the
+        #   embedder scored low. ⇒ Widening the pool without this set would have
+        #   been a change that looked right, tested green on any query whose
+        #   answer was already in the shortlist, and done nothing on the queries
+        #   it was written for.
+        _bm25_admitted: set[int] = set()
+        if rank_by == "bm25":
+            _hits = _bm25.top_matches(query, _bm25_stats_for(state),
+                                      limit=max(top_k * 4, 20))
+            if _hits:
+                _seen = set(int(x) for x in candidate_idx)
+                _extra_idx = [d for d, _s in _hits if d not in _seen]
+                if _extra_idx:
+                    _bm25_admitted = set(_extra_idx)
+                    candidate_idx = np.concatenate(
+                        [candidate_idx, np.array(_extra_idx, dtype=candidate_idx.dtype)])
+
         # Recency weighting: recent memories rank higher when similarity is close.
         # Uses timestamps from hippocampus metadata if available.
         # Formula: score * (0.5 + 0.5 * exp(-ln2 * age / half_life))
@@ -3031,10 +3160,21 @@ async def _search_impl(request: Request, envelope: str = "api") -> JSONResponse:
         has_recency = RECENCY_HALF_LIFE > 0 and hippo_meta is not None
         hippo = state.get("hippocampus")  # per-pattern structured meta: pattern_id, prev, next, flags
 
+        # ⭐ Computed once per request, never per result: the corpus pass is the
+        #   expensive half (255 ms at 4,213 passages) and scoring one passage is
+        #   0.05 ms. ⛔ Hoisting this wrong would be a four-thousand-fold mistake.
+        _bm25_stats = _bm25_stats_for(state)
+
         boosted = []
         for i in candidate_idx:
             base_score = float(scores[i])
-            if base_score < 0.05:
+            # ⭐ The semantic floor is skipped ONLY for a passage admitted on its
+            #   BM25 score, and only when the caller asked to rank by BM25. It was
+            #   let in for a reason the floor cannot see; applying a cosine cutoff
+            #   to it would be judging it by the measure it was chosen against.
+            # ⛔ The floor still applies to everything else, including on this
+            #   same request. This widens one door, it does not remove the wall.
+            if base_score < 0.05 and int(i) not in _bm25_admitted:
                 continue
             # Skip tombstoned patterns (hippocampus flags bit 0x01 = TOMBSTONE)
             if hippo and i < len(hippo):
@@ -3054,8 +3194,11 @@ async def _search_impl(request: Request, envelope: str = "api") -> JSONResponse:
                     recency = 0.5 + 0.5 * math.exp(-_ln2 * age / RECENCY_HALF_LIFE)
                     final *= recency
                     recency_mult = recency
+            # ⛔ NOT added to `final`. BM25 is reported and orderable, and the
+            #   blended score is byte-for-byte what it was before this landed.
             boosted.append((i, final, _signals_for(
-                i, base_score, boost, recency_mult, sig_cosine, sig_hamming)))
+                i, base_score, boost, recency_mult, sig_cosine, sig_hamming,
+                bm25_score=_bm25.score_text(query, state["texts"][i], _bm25_stats))))
 
         # ⭐ `score` ALWAYS means the same thing -- the blended, boosted, recency-
         # weighted number -- whatever `rank_by` is. Only the ORDER changes. Making
@@ -3069,7 +3212,11 @@ async def _search_impl(request: Request, envelope: str = "api") -> JSONResponse:
         if rank_by == "blend":
             boosted.sort(key=lambda x: x[1], reverse=True)
         else:
-            _key = "cosine" if rank_by == "cosine" else "hamming"
+            # ⭐ `bm25` joins the component-ordering branch unchanged: the same
+            #   null-sorts-last rule applies, and it matters here too -- a query
+            #   whose every term is absent from the cart scores 0.0 for every
+            #   passage, and a flat order is the honest answer to that.
+            _key = {"cosine": "cosine", "hamming": "hamming"}.get(rank_by, rank_by)
             boosted.sort(
                 key=lambda x: (x[2].get(_key) is not None, x[2].get(_key) or 0.0, x[1]),
                 reverse=True)
@@ -3198,9 +3345,15 @@ async def _search_impl(request: Request, envelope: str = "api") -> JSONResponse:
             # Returned once per response rather than per result: without them the
             # per-result components cannot be checked against the score they
             # produced, and an unverifiable signal is decoration.
+            # ⭐⭐ The bm25_* constants are NOT optional extras here. `bm25` does not
+            #   participate in `score`, so "check it against the number it produced"
+            #   cannot justify it; being recomputable is its entire warrant, and
+            #   these are what make that possible. ⛔ Dropping them turns a signal
+            #   into decoration, which is the thing this block exists to prevent.
             "scoring": {
                 "hamming_blend": HAMMING_BLEND,
                 "recency_half_life_s": RECENCY_HALF_LIFE,
+                **_bm25.scoring_block(_bm25_stats),
             },
         }
         if filter_matched is not None:
@@ -6982,6 +7135,34 @@ def mount_cartridge(name: str, session_id: str = "", owner_id: str = "",
         # general and still be read-only to THIS consumer.
         state["mount_read_only"] = bool(read_only)
 
+        # ⭐ WARM THE BM25 CORPUS STATISTICS HERE, so the cost lands on the mount
+        #   rather than ambushing somebody's first search. MEASURED on real carts:
+        #     a small document cart     116 passages,  0.2 MB ->     6 ms
+        #     a small evidence cart      37 passages         ->     1 ms
+        #     a large capture cart    7,283 passages, 39.6 MB -> 2,104 ms
+        #   ⇒ On a small cart this is noise. On `heartbeat` it is two seconds, and
+        #     two seconds arriving on a search reads as a hang, where two seconds
+        #     on a mount reads as a mount.
+        #
+        # ⛔⛔ THIS IS THE OPTIMIZATION, NOT THE MECHANISM. `_bm25_stats_for` still
+        #   computes on demand and is still the thing search calls, because
+        #   `state["texts"]` is assigned from SIX places and a warm hook on five of
+        #   them is a gate nothing calls on the sixth. ⇒ If this line is ever
+        #   skipped, the only consequence is that one search pays the cost. If the
+        #   lazy path were removed instead, the consequence would be a wrong or
+        #   missing signal, which is unacceptable for a number other people check.
+        # ⚠ Best-effort by design: a failure here must never fail a mount.
+        try:
+            _bm25_stats_for(state)
+        except Exception as _e:                              # noqa: BLE001
+            # ⛔ `log` is a LOGGER, not a function. A first draft of this line
+            #   called `log(...)`, which raises TypeError -- inside the handler
+            #   that exists to stop a stats failure from failing the mount. It
+            #   compiled and all 81 tests passed, because nothing exercises this
+            #   branch. ⇒ A crash in an exception handler is the one that converts
+            #   a warning into the outage it was written to prevent.
+            log.warning("[bm25] corpus stats deferred to first search: %s", _e)
+
         # Pattern 0 v2: extract briefing + ownership block + cart
         # type. Two sources:
         #   (a) Mempacks: the Supabase row carries briefing + ownership; populated
@@ -8311,7 +8492,20 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
         candidate_idx = np.argsort(scores)[-candidate_k:][::-1]
 
         # ⭐ One overlay read per query, not one per candidate. See `_hot_ranks`.
+        # (bm25 union is applied on the REST/v1 path; see `_search_impl`.)
         hot_ranks = _hot_ranks(state, session_id)
+
+        # ⭐ Once per query. Warmed at mount, so normally a dict lookup.
+        _bm25_stats = _bm25_stats_for(state)
+        # ⛔⛔ A DICT, NOT A FIFTH TUPLE SLOT, and the file told me why. The comment
+        #   below `boosted` records that widening these tuples from 3 to 4 "raised
+        #   ValueError on every split-cart search -- while `import membot_server`
+        #   still succeeded and `ast.parse` still passed." The 4-arity unpack that
+        #   broke is still there, at the `for rank, (i, final_score, kw_boost,
+        #   hot_boost)` line. ⇒ Keying by index touches none of the six uses of
+        #   `boosted`, which I grepped rather than assumed, exactly as that comment
+        #   prescribes.
+        _bm25_by_idx = {}
 
         boosted = []
         for i in candidate_idx:
@@ -8321,6 +8515,11 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
             text_lower = state["texts"][i].lower()
             hits = sum(1 for kw in keywords if kw in text_lower)
             boost = min(hits * 0.03, 0.12)  # up to 0.12 boost (4+ keyword hits)
+            # ⛔ REPORTED, NOT ADDED. `base_score + boost + hot` below is exactly
+            #   what it was before BM25 existed; ranking on this surface does not
+            #   move. Same promise as the /v1 path.
+            _bm25_by_idx[int(i)] = _bm25.score_text(
+                query, state["texts"][i], _bm25_stats)
             # ⛔ RERANK, NEVER INJECT: `i` is already in the semantic candidate
             #   set, so attention can reorder what matched and cannot add what
             #   did not.
@@ -8410,6 +8609,17 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
                     "cart": state["cartridge_name"]}
             if hot_boost:
                 _row["heat"] = round(float(hot_boost), 4)
+            # ⭐⭐ ALWAYS PRESENT, even at 0.0, and that breaks with `heat` above on
+            #   purpose. Two conventions live in this file and they disagree:
+            #   `heat` is omitted when zero, while `_v1_match` insists a field is
+            #   "always present, null when withheld or unknown" because "a field
+            #   that disappears is indistinguishable from a field this build does
+            #   not have."
+            #   ⇒ For `heat`, absent and zero mean the same thing to a consumer.
+            #     For bm25 they do not: a missing key would leave an agent unable
+            #     to tell an older server from a passage where no query term
+            #     matched, and the second is a real, useful answer.
+            _row["bm25"] = round(float(_bm25_by_idx.get(int(i), 0.0)), 6)
             structured.append(_row)
             if len(text) > 500:
                 text = text[:500] + "..."
@@ -8523,6 +8733,18 @@ def memory_search(query: str, top_k: int = 5, session_id: str = "", verbose: boo
             _extra["seat"] = session_id
         if proposal_note:
             _extra["open_proposals"] = True
+        # ⭐⭐ THE CONSTANTS RIDE WITH THE SIGNAL, OR THE SIGNAL IS DECORATION.
+        #   `bm25` in the rows above does not feed `score`, so the only thing that
+        #   makes it checkable is that a reader can recompute it. On /v1 that lives
+        #   in the `scoring` block; this surface had no such block, and adding the
+        #   number without the constants would have shipped exactly the
+        #   unverifiable signal this codebase keeps refusing to ship.
+        # ⇒ `extra` was already the designed hook, so no signature changes.
+        # ⚠ `bm25_over` matters more here than on /v1: the prose below shows a
+        #   500-char TRUNCATION, and on a split cart `text` comes from SQLite
+        #   while the score was computed over `state["texts"][i]`. A reader who
+        #   tokenizes what they can see gets a near-miss.
+        _extra["scoring"] = _bm25.scoring_block(_bm25_stats)
         return (_search_meta("ok", cartridge=state["cartridge_name"],
                              searched=n_searched, returned=len(results),
                              ms=elapsed_ms, mode=search_mode,

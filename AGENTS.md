@@ -22,7 +22,12 @@ It is a single machine-readable line, always first:
 
 ```text
 MEMBOT-META {"v":1,"op":"search","status":"ok","looked":true,"cartridge":"brain",
-             "searched":4213,"returned":3,"ms":41,"results":[{"id":912,"score":0.73}]}
+             "searched":4213,"returned":3,"ms":41,
+             "results":[{"id":912,"score":0.73,"cart":"brain","bm25":6.69}],
+             "scoring":{"bm25_k1":1.2,"bm25_b":0.75,"bm25_avgdl":769.5,
+                        "bm25_N":4213,"bm25_tokenizer":"wc-bm25-tok-1",
+                        "bm25_over":"stored_passage_text",
+                        "bm25_over_snippets":false}}
 ```
 
 ⇒ ⛔ **`status` tells you whether the store was consulted at all**, which an empty answer never
@@ -48,6 +53,43 @@ difference matters: zero is a claim, null is an absence of one.
 
 ⓘ The prose beneath the line is unchanged, so nothing that parses the old text breaks. The
 coverage line is the index; the text is the payload.
+
+### ⭐ `bm25` on each result, and why it is separate from `score`
+
+Each result carries **`bm25`**: the sparse relevance score, weighted so a rare term counts for
+more than a common one and a long passage cannot win by sheer length. ⓘ Under the older keyword
+signal a control identifier and the word "the" scored identically.
+
+⛔ **It is not part of `score`.** The ordering you get is the ordering you would have got before
+`bm25` existed. It is reported so you can threshold or re-rank on it yourself.
+
+⚠ **Two things to know before you use the number:**
+
+- ⛔ **It is not comparable across queries.** Raw and unbounded, and the scale depends on the
+  query's terms. Order results *within* one query with it; never set a fixed cutoff across
+  different ones.
+- ⭐ **It is always present, including `0.0`.** Zero means no query term appeared in that
+  passage, which is a real answer. A missing key would mean an older server, and you need to be
+  able to tell those apart.
+
+**`scoring` carries what you need to recompute it**, because a number you cannot check is
+decoration and this one does not feed `score`, so arithmetic against `score` cannot check it:
+
+- ⭐ **`bm25_N` against `searched`** — these should match. If they disagree, the term statistics
+  are stale relative to what was searched, and the scores are approximate.
+- ⭐⭐ **`bm25_over` names the string that was scored.** It is `stored_passage_text`: the passage
+  as the cart stores it. ⛔ **That is NOT the text you see.** Your result carries a rendered,
+  truncated preview, and on a split cart the displayed text comes from a different place again.
+  ⇒ Tokenizing what you can see gives a number within about half a percent of ours, which is the
+  worst possible outcome — it reads as a rounding error and sends you looking for a bug in your
+  own arithmetic. ⭐ Use `get_passage` and the cart's own text if you intend to verify.
+- **`bm25_tokenizer`** pins how text is split into terms. ⛔ Match it exactly or your number
+  will not match ours, and neither of you will be able to tell whose implementation is wrong.
+- **`bm25_over_snippets`** is `true` on a split cart, where only snippets are resident, so the
+  statistics describe snippets rather than whole passages.
+
+ⓘ `rank_by` is not available on this surface. It exists on the REST and `/v1` HTTP endpoints; see
+[README.md](README.md).
 
 ⚠ **The server is read-only unless it was started with `--writable`.** `memory_store` and
 `save_cartridge` will refuse. Notes are a separate path and are usually available.

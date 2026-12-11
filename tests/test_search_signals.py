@@ -77,11 +77,20 @@ def reconstruct(sig, blend):
     return (base + sig["keyword_boost"]) * rec
 
 
-print("\nSS1 - the five components, and null where a component did not apply")
+print("\nSS1 - the six components, and null where a component did not apply")
 
+# ⭐ STAYS AN EXACT SET MATCH, 2026-12-11. `bm25` was added to `signals` and this
+#   assertion caught it, which is the assertion working. ⛔ The fix is NOT to
+#   relax this to a subset check: exactness is what makes it a contract test, and
+#   a subset check would stop catching a field appearing by accident -- which is
+#   the failure this line exists to find.
+# ⚠ `bm25` is the one component that does NOT feed `score`, so `_reconstruct`
+#   below deliberately ignores it. That is not an omission; adding it there would
+#   assert a formula that is not the one we implement.
 # Both similarity components present.
 s = _signals_for(0, 0.8, 0.06, 0.75, [0.9], [0.5])
-check("all five keys present", set(s) == {"cosine", "hamming", "keyword_boost", "recency", "base"},
+check("all six keys present",
+      set(s) == {"cosine", "hamming", "keyword_boost", "bm25", "recency", "base"},
       ",".join(sorted(s)))
 check("cosine reported from the pre-blend array", s["cosine"] == 0.9)
 check("hamming reported from the pre-blend array", s["hamming"] == 0.5)

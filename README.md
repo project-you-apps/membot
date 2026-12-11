@@ -135,13 +135,76 @@ job, what the returns mean, and the failure modes worth handling.
 
 ## How search works
 
-Three signals, combined:
+Four signals. **Three are combined into the score; the fourth is reported and not combined**,
+and the difference is deliberate rather than a stage of work we have not finished.
+
+Combined into `score`:
 
 - **Cosine** over sentence-transformer embeddings (Nomic) — semantic similarity.
 - **Hamming** over a 768-bit binary signature per passage (96 bytes) — fast, cheap prefiltering
   and a second opinion on ranking.
 - **Keyword reranking** — surface matches that embedding geometry misses, like identifiers and
-  proper nouns.
+  proper nouns. ⚠ A capped hit count: it saturates at four hits, so five hits and fifty hits
+  score the same, and it weighs a control identifier exactly as heavily as the word "the".
+
+Reported, and **not** part of `score`:
+
+- **BM25** — the sparse channel done properly, with **inverse document frequency** so a rare
+  term counts for more than a common one, and **length normalization** so a long passage cannot
+  win by having more words in it. On a hundred-document corpus where one passage held a unique
+  identifier, the identifier scored **8.42** against a filler word's **0.005**. Under the
+  keyword signal above, those two tie at 0.03.
+
+### Why BM25 is reported rather than added to the score
+
+Because changing how ranking behaves is a different decision from adding a measurement, and
+they should not arrive together. Existing callers see the same order they saw before; anyone who
+wants BM25 ordering asks for it with `rank_by`.
+
+⭐ **And because a number you cannot check is decoration.** Every other signal can be verified
+by arithmetic — the score is reconstructible from its parts. BM25 cannot be checked that way,
+precisely because it does not feed the score. So it carries its own warrant instead: everything
+needed to **recompute it independently** comes back with the results.
+
+| returned under `scoring` | what it is for |
+| --- | --- |
+| `bm25_k1`, `bm25_b` | the two BM25 parameters. 1.2 and 0.75, the conventional defaults |
+| `bm25_avgdl`, `bm25_N` | the corpus the weighting was computed over. ⭐ **Compare `bm25_N` against `searched`** — if they disagree, the statistics are stale |
+| `bm25_tokenizer` | a version string for how text is split into terms. ⛔ A verifier who tokenizes differently gets a different number and cannot tell our bug from theirs |
+| `bm25_over` | **which string was scored.** Currently `stored_passage_text` |
+| `bm25_over_snippets` | `true` on a split cart, where only snippets are resident, so the statistics describe snippets rather than whole passages |
+
+⚠ **`bm25_over` deserves the extra sentence.** Search results carry a *rendered* view of a
+passage and a truncated snippet, and the score was computed over neither — it was computed over
+the passage as the cart stores it. Those differ: on one real passage they were 1138, 1055 and
+316 characters, and scoring the rendered form gave 6.735 where the stored form gave 6.695. Both
+are arithmetically right; they are of different strings. ⇒ Without that field a reader
+reproduces the wrong one, lands within half a percent, and goes hunting for a floating-point bug
+that is not there.
+
+⚠ **BM25 is not comparable across queries.** Neither is the keyword signal. Both are raw and
+unbounded, and the scale depends on the query's terms. Use either to order results *within* one
+query; never as an absolute threshold across different ones.
+
+### Choosing the ordering: `rank_by`
+
+On `/api/search` and `/v1/search`:
+
+| `rank_by` | orders by |
+| --- | --- |
+| `blend` (default) | the combined score — cosine and Hamming blended, keyword boost added, recency applied |
+| `cosine` | semantic similarity alone |
+| `hamming` | the binary signature alone |
+| `bm25` | the weighted sparse score |
+
+ⓘ `score` always means the same quantity whatever you order by. **Only the order changes.** A
+result whose chosen component is missing sorts last rather than being dropped — on a
+signature-only cart every cosine is null, and `rank_by="cosine"` there is a question the cart
+cannot answer.
+
+⛔ **`rank_by="lexical"` is refused, and will stay refused.** It would order by the capped
+keyword count described above, which saturates, carries no term weighting, and is not comparable
+across queries. `bm25` is the option that one was waiting for.
 
 ⓘ **An honest note on "associative" search.** Membot can return neighbours a literal query would
 not have found. Having tested it, we attribute that to the **embedding model's** representation
