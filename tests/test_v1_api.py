@@ -83,13 +83,30 @@ check("empty-string values are dropped rather than matched literally",
       "an empty predicate would exclude everything")
 
 print("\nV2 - rank_by refusals name the reason")
-check("lexical is refused as NOT YET, naming BM25",
-      "BM25" in ms._rank_by_error("lexical") and "not built yet" in ms._rank_by_error("lexical"))
+# ⭐⭐ REWRITTEN 2026-12-11, AND THE OLD ASSERTION WAS RIGHT TO FAIL. It required
+#   the refusal to say BM25 was "not built yet" -- a promise about the future. BM25
+#   landed today, so that sentence became FALSE, and a refusal citing a reason that
+#   has already been satisfied is worse than a blunt one: it tells the caller to
+#   wait for something that has already arrived under a different name.
+# ⇒ What is now asserted is the thing that stayed true: lexical is refused, the
+#   refusal is PERMANENT rather than pending, and it points at the option that
+#   does exist.
+_lex_err = ms._rank_by_error("lexical")
+check("the lexical refusal no longer claims BM25 is unbuilt",
+      "not built yet" not in _lex_err, _lex_err[:80])
+check("the lexical refusal points the caller at bm25",
+      "bm25" in _lex_err, _lex_err[:80])
+check("the lexical refusal says why, not just no",
+      any(w in _lex_err for w in ("saturates", "term weighting", "compared across")),
+      _lex_err[:80])
 check("an unknown value is refused as NOT SUPPORTED, listing what is",
       "not a supported ranking" in ms._rank_by_error("magic"))
-check("lexical is absent from the supported set on purpose",
+# ⚠ STAYS AN EXACT SET MATCH. `bm25` joining caught this line, which is the line
+#   working. A subset check here would let a ranking be added silently, and
+#   `rank_by` is a published contract field.
+check("the supported set is exactly blend, cosine, hamming, bm25",
       "lexical" not in ms._RANK_BY_SUPPORTED and
-      ms._RANK_BY_SUPPORTED == frozenset({"blend", "cosine", "hamming"}),
+      ms._RANK_BY_SUPPORTED == frozenset({"blend", "cosine", "hamming", "bm25"}),
       ",".join(sorted(ms._RANK_BY_SUPPORTED)))
 
 print("\nV3 - the empty envelope, as a unit")
