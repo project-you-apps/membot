@@ -121,6 +121,7 @@ Membot exposes about fifty MCP tools. Grouped by the job rather than alphabetica
 | **Mount and manage carts** | `mount_cartridge` · `unmount` · `list_cartridges` · `multi_mount` · `multi_mount_directory` · `multi_list` · `multi_unmount` · `get_status` |
 | **Annotate** | `note_add` · `notes` · `note_share` · `propose_correction` · `proposals` |
 | **Write and persist** | `memory_store` · `save_cartridge` · `get_pattern_meta` |
+| **Create carts, with hashed drafts** | `create_cartridge` · `add_to_cartridge` · `cartridge_drafts` — off by default; see [Creating carts from an agent](#creating-carts-from-an-agent) |
 | **Per-seat attention** | `seat_hot_stack` · `firm_hot_stack` · `seat_hide` · `seat_hidden` |
 | **Scoped subsets** | `subcart_create` · `subcart_list` · `subcart_export` · `subcart_delete` |
 | **Agent-owned memory (Mempack)** | `mempack_read_pattern_i` · `mempack_update_pattern_i` |
@@ -278,6 +279,64 @@ works today. ⛔ It is *not* yet a personal memory that follows you across carts
 moving what you worked on in a session into a durable personal or organizational store — is
 designed and not built, and a personal cart is not auto-mounted when you sign in. ⇒ Both are on
 the roadmap below.
+
+---
+
+## Creating carts from an agent
+
+An agent can create a cartridge, add to it, and read its history, over MCP or HTTP, with no
+hosted account. ⭐ That is what lets an agent platform give each agent its own memory without a
+person building one for it.
+
+**It is off until the person running the server turns it on**, with three settings, and each
+missing one is refused by name:
+
+```bash
+python membot_server.py --transport http --port 8000 --writable
+# with, in the environment:
+MEMBOT_ALLOW_CREATE=1
+MEMBOT_PRINCIPAL="Jane Doe"          # who is accountable for what gets created
+```
+
+**Who owns what.** Every cart this creates is **owned by the principal** — the person (or
+organization) running the server — and records the agent as its **writer**. An agent is never an
+owner, and nothing a caller sends can change the principal. ⓘ The reason is accountability: when
+something an agent created at 3am needs a decision, someone has to be answerable for it.
+
+**Where the content can come from.** Inline text, and files **under one import folder**. That
+folder is the server's working directory at startup unless `MEMBOT_IMPORT_DIR` names another.
+⭐ Under stdio MCP, the agent launching the server sets that working directory, so it is the
+agent's own project folder. Paths are resolved through links before they are checked, so a
+symlink or junction pointing outside the folder is refused. Accepted types: txt, md, pdf, docx,
+csv, xlsx — never a cartridge file. Everything passes the same ingest redaction filter as the
+cart builder, which refuses by default.
+
+**Drafts.** Creating a cart makes **draft 1**. Each `add_to_cartridge` makes the next draft. Every
+draft has a **`draft_hash`** — the cart's integrity fingerprint, covering everything in the file —
+and is recorded in a hash-chained journal together with the hash of the draft before it, so the
+chain of drafts can be checked independently of the file. Each source's own sha256 (of the raw
+bytes, and of the text that was ingested) is stored **inside** the cart. Only the latest file is
+kept unless `MEMBOT_KEEP_ALL_DRAFTS=1`; every draft's hash is kept regardless.
+
+**Limits**, so a runaway agent is noticed the same day:
+
+| Setting | Default |
+| --- | --- |
+| `MEMBOT_CREATE_MAX_PER_SESSION` | 5 carts per session |
+| `MEMBOT_CREATE_MAX_PER_PRINCIPAL` | 50 carts per principal |
+| `MEMBOT_CREATE_MAX_CART_MB` | 200 MB per cart |
+| `MEMBOT_CREATE_MAX_PER_HOUR` | 10 per rolling hour |
+
+A refusal at a limit names the limit, the current count and the maximum, and says what to do.
+Only the person running the server can raise one.
+
+⛔ **The limits are a courtesy, not a security boundary.** A local agent with access to the
+filesystem can write a cartridge file directly and never call these tools. What stops such a file
+is the integrity check on mount and the trusted cartridge folders — not the limits.
+
+**HTTP:** `POST /v1/cartridges` · `POST /v1/cartridges/{name}/documents` ·
+`GET /v1/cartridges/{name}/drafts`. The two write routes refuse requests from browser pages, like
+every other write route.
 
 ---
 
@@ -518,6 +577,7 @@ one that matters: a fix which simply stopped all saves would pass the first two.
 | Membox — shared writable carts with a lock | ✅ phase 1 |
 | Federation across machines | ✅ shipped |
 | Hot Stack — per seat and firm-wide | ✅ shipped |
+| Agent-facing cart creation, with hashed drafts and a local registry | ✅ shipped, off by default |
 | **Promotion — session work into a durable personal store** | ⬜ designed |
 | **Auto-mounted personal cart on sign-in** | ⬜ designed |
 | **Verified identity binding (signatures)** | ⬜ designed |

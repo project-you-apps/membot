@@ -1,0 +1,90 @@
+# Known issues
+
+Current limits, kept here rather than in commit messages so they can be corrected when they
+stop being true. Each entry says what the limit is and what it means for you, not when it was
+discovered.
+
+⚠ Last reviewed: 2026-12-13.
+
+---
+
+## Ingest
+
+**Tokenization for the identifiers an ERP export actually carries is designed and NOT built.**
+Account and routing numbers, SSNs, a credential inside a config export. The cart builder applies
+a redaction filter at ingest and defaults to refusing rather than passing something unexamined,
+but that is not the same capability.
+
+⇒ Treat Membot as something that will faithfully store whatever it is handed, and scope the
+input accordingly.
+
+**A cart cleanup is not a text edit.** Embeddings computed from the original wording still
+encode it, so masking strings while keeping the vectors looks clean and is not.
+
+⇒ Cleaning a cart means rebuilding it from source, with a new hash.
+
+---
+
+## Retrieval
+
+**BM25 is raw and not comparable across queries.** So is the `lexical` signal. Both are
+unbounded and their scale depends on the query's terms.
+
+⇒ Use either to order results *within* one query. ⛔ Never as a fixed threshold across
+different ones, and it does not help an absolute "none found" floor.
+
+**`rank_by` is available on `/api/search` and `/v1/search` only.** The MCP `memory_search`
+surface reports `bm25` and the `scoring` constants but takes no `rank_by`.
+
+⇒ The eligibility widening described in the README does not apply there. That surface reports;
+it does not reorder.
+
+**On a cartridge above the in-memory index budget, `bm25_full_corpus` is `false`** and BM25
+ranks only the dense shortlist.
+
+⇒ There is deliberately **no partial index**: the table is dropped entirely rather than left
+covering part of the cartridge, because a half-index would make retrieval silently blind to the
+rest while looking complete. Document-sized cartridges are well inside the budget.
+
+---
+
+## Creating carts
+
+**The creation limits are a courtesy, not a security boundary.** A local agent with filesystem
+access can write a cartridge file directly and never call `create_cartridge`.
+
+⇒ What stops such a file is the integrity check on mount and the trusted cartridge folders.
+Rely on those, not on the limits.
+
+**Only carts made with `create_cartridge` are in the local registry.** Carts made with the
+command-line builder, with `auto_create` on `/api/mount`, or copied into a folder by hand have
+no owner recorded and no draft history.
+
+⇒ `cartridge_drafts` and `add_to_cartridge` refuse them by name, rather than inventing a history.
+
+**Ownership is recorded, not enforced, on local carts.** A created cart's manifest names its
+owner and writer, but mounting a local cart does not check them; only hosted (Mempack) carts
+are checked. That is why creation writes no permission fields: it would be claiming a control
+that does not exist.
+
+**Over HTTP the writer's identity is `claimed`**, as it is for every HTTP write: recorded as the
+caller stated it and marked as unchecked.
+
+---
+
+## Membox
+
+**`memory_search` reports `empty_cart` for a cart that is not empty**, when its contents were
+written through Membox.
+
+**Membox has no `membox_get_passage`**, so a hit truncated at 300 characters cannot be read in
+full through the surface that returned it.
+
+---
+
+## Sessions
+
+**A session id longer than 64 characters is silently truncated**, so two long ids sharing a
+prefix resolve to the same seat.
+
+⚠ Per-seat separation is a convention rather than a boundary in any case — see AGENTS.md.

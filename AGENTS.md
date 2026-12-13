@@ -152,6 +152,9 @@ it is safe to call as a check before any remount.
 | Record **why** something is the way it is | `note_add(kind="why")` | `memory_store` |
 | Say a note is wrong | `propose_correction` | editing or re-storing |
 | Add a new fact to the store | `memory_store` | `note_add` |
+| Start a new cart of your own | `create_cartridge` | asking a human to build one, if creation is on |
+| Add documents to a cart you created | `add_to_cartridge` | `memory_store` one passage at a time |
+| See a cart's drafts and their hashes | `cartridge_drafts` | — |
 | See what changed since last time | `what_changed` | re-searching and diffing yourself |
 | Keep your own working set | `seat_hot_stack` | a local scratch file |
 
@@ -159,6 +162,30 @@ it is safe to call as a check before any remount.
 commentary *about* a passage — reasoning, a caution, a decision. A **store** adds a new passage
 to the corpus. ⇒ If what you are writing would be meaningless without the thing it points at,
 it is a note.
+
+### Creating a cart, specifically
+
+`create_cartridge(name, texts=[...], files=[...])` makes a new cart as **draft 1**;
+`add_to_cartridge` makes the next draft; `cartridge_drafts` shows the history. Each draft has a
+`draft_hash` you can quote later to say exactly which version you worked from.
+
+⚠ **It is off unless the person running the server enabled it.** If the reply says
+`creation_disabled`, `read_only` or `no_principal`, that is a decision someone made — report it,
+do not look for another way to create the cart.
+
+⭐ **You are the writer, not the owner.** The cart belongs to the principal the server names, and
+the record says so. Write in it as though that person will read it.
+
+⚠ **Files must be under the server's import folder** — usually your project folder. A refusal
+named `outside_import_root` says which folder is allowed. ⛔ Do not copy a file somewhere else to
+get around it.
+
+⛔ **At a limit, stop.** The refusal names the limit (`per_session`, `per_hour`, `per_principal`,
+`max_cart_mb`), the count and the maximum. Reuse a cart you already made with `add_to_cartridge`,
+or tell the human; only they can raise it.
+
+⇒ After `add_to_cartridge`, any session that had the cart mounted sees it as stale. Remount to
+search the new passages.
 
 ### `walk_associate`, specifically
 

@@ -4439,6 +4439,88 @@ def _refuse_browser_write(request):
 
 
 # ============================================================
+# AGENT-FACING CART CREATION — /v1/cartridges (2026-12-13)
+# ============================================================
+#
+# ⭐ Every rule lives in cart_create.py, so these routes and the MCP tools below cannot
+#   drift apart and the tests reach the rules without a server. These wrappers do three
+#   things only: establish the seat, pass the server's writable state, and render.
+#
+# ⛔ The writer is the SEAT. The owner is MEMBOT_PRINCIPAL, which no request can set.
+import cart_create  # noqa: E402  (imported at startup: it captures the import root then)
+
+
+def _cc_writable() -> bool:
+    return not _server_config.get("read_only", True)
+
+
+def _cc_identity(seat: str) -> str:
+    try:
+        return seat_identity.resolve_seat(seat).get("source") or "default"
+    except Exception:                                       # noqa: BLE001
+        return "default"
+
+
+@mcp.custom_route("/v1/cartridges", methods=["POST", "OPTIONS"])
+async def v1_create_cartridge(request: Request) -> JSONResponse:
+    """Create a cartridge, empty or from inline text and files under the import root."""
+    if request.method == "OPTIONS":
+        return JSONResponse({}, headers=_cors_headers(request, write=True))
+    refusal = _refuse_browser_write(request)
+    if refusal is not None:
+        return refusal
+    try:
+        data = await request.json()
+    except Exception:                                       # noqa: BLE001
+        return JSONResponse({"status": "error", "error": "body must be JSON"},
+                            status_code=400, headers=_cors_headers(request, write=True))
+    seat = _rest_seat(request, data.get("session_id", ""))
+    _log_rest(request, "V1-CARTRIDGES-POST", f"name={data.get('name', '')}")
+    _text, env, code = cart_create.reply(
+        "create_cartridge", cart_create.create_cartridge, data.get("name", ""),
+        texts=data.get("texts") or [], files=data.get("files") or [],
+        briefing=data.get("briefing", ""), writable=_cc_writable(), writer=seat,
+        identity_source=_cc_identity(seat), session_id=seat, surface="WEB")
+    env.pop("path", None)   # ⚠ never hand a filesystem path to an HTTP caller
+    return JSONResponse(env, status_code=code, headers=_cors_headers(request, write=True))
+
+
+@mcp.custom_route("/v1/cartridges/{name}/documents", methods=["POST", "OPTIONS"])
+async def v1_add_to_cartridge(request: Request) -> JSONResponse:
+    """Add sources to a cartridge this tool created. Makes the next hashed draft."""
+    if request.method == "OPTIONS":
+        return JSONResponse({}, headers=_cors_headers(request, write=True))
+    refusal = _refuse_browser_write(request)
+    if refusal is not None:
+        return refusal
+    try:
+        data = await request.json()
+    except Exception:                                       # noqa: BLE001
+        return JSONResponse({"status": "error", "error": "body must be JSON"},
+                            status_code=400, headers=_cors_headers(request, write=True))
+    name = request.path_params.get("name", "")
+    seat = _rest_seat(request, data.get("session_id", ""))
+    _log_rest(request, "V1-CARTRIDGES-ADD", f"name={name}")
+    _text, env, code = cart_create.reply(
+        "add_to_cartridge", cart_create.add_to_cartridge, name,
+        texts=data.get("texts") or [], files=data.get("files") or [],
+        writable=_cc_writable(), writer=seat, identity_source=_cc_identity(seat),
+        session_id=seat, surface="WEB")
+    env.pop("path", None)
+    return JSONResponse(env, status_code=code, headers=_cors_headers(request, write=True))
+
+
+@mcp.custom_route("/v1/cartridges/{name}/drafts", methods=["GET", "OPTIONS"])
+async def v1_cartridge_drafts(request: Request) -> JSONResponse:
+    """Read-only: draft numbers, draft hashes, owner and writers, from the registry."""
+    if request.method == "OPTIONS":
+        return JSONResponse({}, headers=_cors_headers(request))
+    name = request.path_params.get("name", "")
+    _text, env, code = cart_create.reply("cartridge_drafts", cart_create.cartridge_drafts, name)
+    return JSONResponse(env, status_code=code, headers=_cors_headers(request))
+
+
+# ============================================================
 # DEPOT DASHBOARD — Operator status board
 # ============================================================
 
@@ -7831,6 +7913,57 @@ def seat_hidden(session_id: str = "") -> str:
                      f"a different mount, or since removed)")
     lines.append("Use seat_hide(indices, unhide=True) to restore any of these.")
     return "\n".join(lines)
+
+
+@mcp.tool()
+def create_cartridge(name: str, texts: list[str] | None = None, files: list[str] | None = None,
+                     briefing: str = "", session_id: str = "") -> str:
+    """Create a new cartridge, empty or from sources. It becomes draft 1.
+
+    Off unless the server runs --writable with MEMBOT_ALLOW_CREATE and MEMBOT_PRINCIPAL set.
+    The cart is OWNED by that principal; you are recorded as its writer.
+
+    Args:
+        name: plain name (letters, digits, . _ -). Never overwrites an existing cart.
+        texts: inline text sources.
+        files: paths under the server's import folder (txt, md, pdf, docx, csv, xlsx).
+        briefing: optional introduction shown to agents that mount it.
+        session_id: your seat.
+
+    The reply starts with a MEMBOT-META line. A refusal names the limit, the current count,
+    the maximum and what to do. ⛔ Do not route around a refusal.
+    """
+    seat = _resolve_session_id(session_id)
+    text, _env, _code = cart_create.reply(
+        "create_cartridge", cart_create.create_cartridge, name, texts=texts or [],
+        files=files or [], briefing=briefing, writable=_cc_writable(), writer=seat,
+        identity_source=_cc_identity(seat), session_id=seat, surface="MCP")
+    return text
+
+
+@mcp.tool()
+def add_to_cartridge(name: str, texts: list[str] | None = None,
+                     files: list[str] | None = None, session_id: str = "") -> str:
+    """Add sources to a cartridge made with create_cartridge. Makes the next hashed draft.
+
+    Refused for a cart this tool did not create, a cart owned by another principal, or a
+    cart whose file changed outside this tool since its last draft. Mounted views of the
+    cart go stale afterwards; remount to see the new passages.
+    """
+    seat = _resolve_session_id(session_id)
+    text, _env, _code = cart_create.reply(
+        "add_to_cartridge", cart_create.add_to_cartridge, name, texts=texts or [],
+        files=files or [], writable=_cc_writable(), writer=seat,
+        identity_source=_cc_identity(seat), session_id=seat, surface="MCP")
+    return text
+
+
+@mcp.tool()
+def cartridge_drafts(name: str) -> str:
+    """Draft history of a cart made with create_cartridge: each draft number and hash,
+    who wrote it, and its sources' hashes. Read-only; works on a read-only server."""
+    text, _env, _code = cart_create.reply("cartridge_drafts", cart_create.cartridge_drafts, name)
+    return text
 
 
 @mcp.tool()

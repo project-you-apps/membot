@@ -833,7 +833,7 @@ def embed_texts(texts: list[str], batch_size: int = 32,
 
 def save_cartridge(output_dir: str, name: str, embeddings: np.ndarray, texts: list[str],
                    metadata: list[bytes] = None, pattern0: bytes = None,
-                   per_pattern_meta: list[dict] = None):
+                   per_pattern_meta: list[dict] = None, extra_members: dict = None):
     """Save cartridge as secure NPZ with integrity manifest and hippocampus metadata.
 
     ⭐ `per_pattern_meta` is written as a 1-D object array of dicts. cart_io's
@@ -878,6 +878,14 @@ def save_cartridge(output_dir: str, name: str, embeddings: np.ndarray, texts: li
                 f"{len(texts)} passages; they are indexed positionally and must match"
             )
         save_kwargs["per_pattern_meta"] = np.array(per_pattern_meta, dtype=object)
+    if extra_members:
+        # ⛔ Additive only. A caller must not be able to replace a member this function
+        #   writes itself, or "extra" becomes a way to swap the embeddings under a manifest
+        #   that describes something else.
+        clash = sorted(set(extra_members) & set(save_kwargs))
+        if clash:
+            raise ValueError(f"extra_members may not replace built-in members: {clash}")
+        save_kwargs.update(extra_members)
 
     np.savez_compressed(cart_path, **save_kwargs)
 

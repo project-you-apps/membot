@@ -114,8 +114,13 @@ VALID_SURFACES = ("CLI", "VSC", "WEB", "MCP")
 # `note` was added that day: the six original verbs came from DESIGN-WAL-2026-09-02 §5,
 # written before sticky notes existed. A note is a genuine event in a document's history
 # -- somebody recorded why it is the way it is -- and sharing one is a `perm_change`.
+#
+# `create` and `draft` were added 2026-12-13 for agent-facing cart creation
+# (cart_create.py): a cart coming into existence, and a cart moving to its next hashed
+# draft, are both events in its history, and the draft chain is only checkable if each one
+# is recorded with the hash it replaced.
 VALID_OPS = ("store", "tombstone", "corroborate", "supersede", "perm_change", "flag",
-             "note")
+             "note", "create", "draft")
 
 # A payload with an inlined embedding is the expected large case (§4: serialize the
 # embedding, do not re-embed on replay -- re-embedding makes replay model-version
