@@ -70,9 +70,16 @@ def snapshot(d):
 
 real_before = snapshot(REAL_CART_DIR)
 
+real_code_before = snapshot(HERE)
+
 ROOT = tempfile.mkdtemp(prefix="cc-test-")
-DATA = os.path.join(ROOT, "data")            # registry + drafts
-CARTS = os.path.join(ROOT, "data", "cartridges")
+# ⛔ DATA and CARTS are DISJOINT ON PURPOSE. The first version nested CARTS inside DATA, so
+#   "the registry went to DATA_DIR" and "the registry went beside the carts" were
+#   indistinguishable -- and the registry WAS going to DATA_DIR, which defaults to the CODE
+#   folder. Caught 2026-12-13 while wiring the Antigravity testbed, not by this file. The
+#   12-07 lesson, repeated: a fixture that points two destinations at one place cannot fail.
+DATA = os.path.join(ROOT, "data")            # must stay EMPTY: nothing may be written here
+CARTS = os.path.join(ROOT, "carts")          # carts, their journals, the registry, drafts
 IMPORT = os.path.join(ROOT, "import")        # the only place file sources may come from
 OUTSIDE = os.path.join(ROOT, "outside")      # beside the import root, NOT under it
 for d in (DATA, CARTS, IMPORT, OUTSIDE):
@@ -90,10 +97,10 @@ def reset(**env):
 
 
 def fresh_world():
-    """Empty data + carts, so limits count from zero."""
-    for d in (DATA,):
-        shutil.rmtree(d, ignore_errors=True)
+    """Empty carts (and so an empty registry), so limits count from zero."""
+    shutil.rmtree(CARTS, ignore_errors=True)
     os.makedirs(CARTS, exist_ok=True)
+    os.makedirs(DATA, exist_ok=True)
 
 
 ON = dict(MEMBOT_ALLOW_CREATE=1, MEMBOT_PRINCIPAL="Test Principal")
@@ -116,6 +123,9 @@ try:
           len({os.path.realpath(p) for p in (CARTS, IMPORT, HERE)}) == 3)
     check("C0b the carts folder is not the real one",
           os.path.realpath(CARTS) != os.path.realpath(REAL_CART_DIR))
+    check("C0c the carts folder is not inside the data folder, nor the reverse",
+          os.path.commonpath([os.path.realpath(CARTS), os.path.realpath(DATA)])
+          not in (os.path.realpath(CARTS), os.path.realpath(DATA)))
 
     # ---------------------------------------------------------------- C1
     print("C1 -- off by default, each switch refused by name")
@@ -349,6 +359,27 @@ try:
           sorted(set(snapshot(REAL_CART_DIR)) ^ set(real_before)))
     check("C12b no temp build folder was left behind",
           not [f for f in os.listdir(CARTS) if f.startswith(".creating-")])
+    check("C12c the data folder received NOTHING (registry and drafts follow the carts)",
+          os.listdir(DATA) == [], os.listdir(DATA))
+    check("C12d the membot code folder is unchanged at the top level",
+          snapshot(HERE) == real_code_before,
+          sorted(set(snapshot(HERE)) ^ set(real_code_before)))
+    check("C12e the registry sits beside the carts",
+          os.path.dirname(cc.registry_path()) == CARTS)
+
+    # ---------------------------------------------------------------- C13
+    print("C13 -- retained drafts stay inside the carts folder and are never listed")
+    fresh_world()
+    reset(MEMBOT_KEEP_ALL_DRAFTS=1, **ON)
+    run(cc.create_cartridge, "keep", texts=["one"], writable=True)
+    run(cc.add_to_cartridge, "keep", texts=["two"], writable=True)
+    kept = os.path.join(cc.drafts_dir("keep"), "keep.draft-1.cart.npz")
+    check("C13a draft 1's file was kept, under the carts folder",
+          os.path.exists(kept) and os.path.realpath(kept).startswith(os.path.realpath(CARTS)))
+    top_level_carts = sorted(f for f in os.listdir(CARTS)
+                             if f.endswith(".npz") or f.endswith(".pkl"))
+    check("C13b only the live cart is at the top level, where find_cartridges looks",
+          top_level_carts == ["keep.cart.npz"], top_level_carts)
 
 finally:
     for k, v in _saved_env.items():

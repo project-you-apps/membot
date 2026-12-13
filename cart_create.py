@@ -309,7 +309,22 @@ def build_passages(sources: list[dict], embed_fn=None, created_at: float | None 
 # ---------------------------------------------------------------------------
 
 def registry_path() -> str:
-    return os.path.join(cart_io.DATA_DIR, REGISTRY_FILENAME)
+    """The registry lives BESIDE THE CARTS, in default_save_dir().
+
+    ⛔ It used to be cart_io.DATA_DIR, which defaults to the CODE folder. An instance confined
+      with MEMBOT_CARTRIDGE_DIRS alone then wrote its carts into the sandbox and its registry
+      outside it -- the 2026-12-07 lesson again: every write destination must derive from the
+      confinement, not from a second setting someone has to remember. Caught 2026-12-13
+      while wiring the Antigravity testbed, before it shipped.
+    ⓘ find_cartridges lists only top-level .npz/.pkl files, so this .jsonl is never mistaken
+      for a cart; each cart's own journal already lives in the same folder.
+    """
+    return os.path.join(cart_io.default_save_dir(), REGISTRY_FILENAME)
+
+
+def drafts_dir(name: str) -> str:
+    """Retained draft files: a SUBFOLDER of the cart folder, which find_cartridges never lists."""
+    return os.path.join(cart_io.default_save_dir(), DRAFTS_DIRNAME, name)
 
 
 def registry_entries() -> list[dict]:
@@ -422,7 +437,7 @@ def _commit_draft(op: str, name: str, cfg: dict, writer: str, identity_source: s
 
     try:
         if os.path.exists(final_cart) and cfg["keep_all_drafts"]:
-            keep_dir = os.path.join(cart_io.DATA_DIR, DRAFTS_DIRNAME, name)
+            keep_dir = drafts_dir(name)
             os.makedirs(keep_dir, exist_ok=True)
             shutil.copy2(final_cart, os.path.join(keep_dir,
                                                   f"{name}.draft-{draft_no - 1}.cart.npz"))
