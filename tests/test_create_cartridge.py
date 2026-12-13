@@ -151,8 +151,16 @@ try:
     man = json.load(open(man_path, encoding="utf-8"))
     check("C2b owner is the PRINCIPAL", man.get("owner_id") == "Test Principal", man.get("owner_id"))
     check("C2c writer is the AGENT", man.get("writer") == "agent-under-test")
-    check("C2d draft 1, draft_hash == fingerprint of the file on disk",
-          man.get("draft_no") == 1 and man.get("draft_hash") == cart_io.fingerprint_cart_file(final))
+    check("C2d draft 1, draft_hash == 'sha256-members-v3:' + fingerprint of the file on disk",
+          man.get("draft_no") == 1 and man.get("draft_hash")
+          == "sha256-members-v3:" + cart_io.fingerprint_cart_file(final), man.get("draft_hash"))
+    check("C2g the draft hash IS the mount check: label == fingerprint_algo, value == fingerprint",
+          man.get("draft_hash") == "%s:%s" % (man.get("fingerprint_algo"), man.get("fingerprint")))
+    created = cc.cartridge_drafts("a1")
+    plain = "sha256:" + hashlib.sha256(open(final, "rb").read()).hexdigest()
+    check("C2h file_sha256 is a PLAIN sha256 of the file's bytes, labeled 'sha256:'",
+          created["drafts"][0]["file_sha256"] == plain,
+          (created["drafts"][0]["file_sha256"], plain))
     check("C2e no permission fields claimed (local perms are not enforced)",
           not any(k in man for k in ("owner_perms", "group_perms", "world_perms")))
     loaded = cart_io.load_cartridge_safe(final)
@@ -204,7 +212,11 @@ try:
     check("C5b draft 2, prev_draft_hash == draft 1's hash",
           st == "ok" and res["draft_no"] == 2 and res["prev_draft_hash"] == h1)
     check("C5c draft_hash == fingerprint of the file now on disk",
-          st == "ok" and res["draft_hash"] == cart_io.fingerprint_cart_file(final_b))
+          st == "ok" and res["draft_hash"]
+          == "sha256-members-v3:" + cart_io.fingerprint_cart_file(final_b))
+    check("C5g the reply carries file_sha256, and it matches the bytes now on disk",
+          st == "ok" and res["file_sha256"]
+          == "sha256:" + hashlib.sha256(open(final_b, "rb").read()).hexdigest())
     with np.load(final_b, allow_pickle=True) as z:
         # ⛔ Compared against what was captured BEFORE the add. Comparing the new file to
         #   itself (the first draft of this arm) could never fail.

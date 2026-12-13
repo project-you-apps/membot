@@ -312,9 +312,19 @@ csv, xlsx — never a cartridge file. Everything passes the same ingest redactio
 cart builder, which refuses by default.
 
 **Drafts.** Creating a cart makes **draft 1**. Each `add_to_cartridge` makes the next draft. Every
-draft has a **`draft_hash`** — the cart's integrity fingerprint, covering everything in the file —
-and is recorded in a hash-chained journal together with the hash of the draft before it, so the
-chain of drafts can be checked independently of the file. Each source's own sha256 (of the raw
+draft is recorded in a hash-chained journal together with the hash of the draft before it, so the
+chain of drafts can be checked independently of the file. Each draft carries two hashes, and each
+names what it is:
+
+| Field | Looks like | What it is |
+| --- | --- | --- |
+| `draft_hash` | `sha256-members-v3:4ed92e20…` | the cart's **integrity fingerprint**, covering every part of the file. ⭐ The same number the integrity check verifies when the cart is mounted |
+| `file_sha256` | `sha256:9c1f…` | a **plain sha256 of the file's bytes** — what anyone can reproduce with a command-line tool |
+
+⚠ They differ on purpose. The fingerprint hashes the cart's contents in a fixed order, so running
+`sha256` over the file gives the `file_sha256`, not the `draft_hash`.
+
+**Sources are hashed too.** Each source's own sha256 (of the raw
 bytes, and of the text that was ingested) is stored **inside** the cart. Only the latest file is
 kept unless `MEMBOT_KEEP_ALL_DRAFTS=1`; every draft's hash is kept regardless.
 

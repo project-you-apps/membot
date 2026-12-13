@@ -26,7 +26,7 @@ THE RULES THIS IMPLEMENTS, and why each one exists
    An agent told only "no" routes around it.
 
 5. A DRAFT IS A HASH, AND THE CHAIN IS CHECKABLE. Draft 1 is the create. Each add makes
-   draft N+1. `draft_hash` is the existing v3 fingerprint of the whole file. Every draft is
+   draft N+1. `draft_hash` is "sha256-members-v3:<the v3 fingerprint>". Every draft is
    journaled with the previous draft's hash, in the cart's own journal and in the registry.
 
 6. NEVER UNPICKLE A FILE WE CANNOT VOUCH FOR. Before an add opens the existing cart, the
@@ -367,12 +367,24 @@ def check_limits(cfg: dict, session_id: str, now: float | None = None) -> None:
 # writing
 # ---------------------------------------------------------------------------
 
+# ⭐ EVERY HASH WE HAND OUT NAMES ITS ALGORITHM, AND THE NAME IS TRUE. Decided 2026-12-13.
+#   - draft_hash  = "sha256-members-v3:<hex>": the integrity fingerprint, which hashes every
+#     member of the cart in a fixed order. ⛔ NOT labeled plain "sha256:" -- a reader would
+#     run sha256 over the file, get a different number, and conclude it had been tampered with.
+#     The part after the colon is exactly the manifest's `fingerprint`, and the label is its
+#     `fingerprint_algo`, so the draft hash and the mount check are visibly one number.
+#   - file_sha256 = "sha256:<hex>": a PLAIN sha256 of the file's bytes. The one an auditor
+#     with nothing but a command line can reproduce.
 def _file_sha256(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         for block in iter(lambda: fh.read(1 << 20), b""):
             h.update(block)
-    return h.hexdigest()
+    return "sha256:" + h.hexdigest()
+
+
+def _draft_hash(path: str) -> str:
+    return f"{cart_io.FINGERPRINT_ALGO}:{cart_io.fingerprint_cart_file(path)}"
 
 
 def _write_json_atomic(path: str, obj: dict) -> None:
@@ -416,7 +428,7 @@ def _commit_draft(op: str, name: str, cfg: dict, writer: str, identity_source: s
                       limit="max_cart_mb", current=size, max=cap,
                       setting="MEMBOT_CREATE_MAX_CART_MB")
 
-    draft_hash = cart_io.fingerprint_cart_file(tmp_cart)
+    draft_hash = _draft_hash(tmp_cart)
     file_sha = _file_sha256(tmp_cart)
     now = time.time()
     payload = {
@@ -460,13 +472,14 @@ def _commit_draft(op: str, name: str, cfg: dict, writer: str, identity_source: s
     except Exception as e:
         raise Refusal("incomplete",
                       f"INCOMPLETE: draft {draft_no} of {name!r} is recorded in the journal "
-                      f"(draft_hash {draft_hash[:12]}…) but the file did not finish landing: "
+                      f"(draft_hash {draft_hash[:34]}…) but the file did not finish landing: "
                       f"{type(e).__name__}: {e}. A person should check {final_cart}.",
                       draft_no=draft_no, draft_hash=draft_hash)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
     return {"cartridge": name, "draft_no": draft_no, "draft_hash": draft_hash,
+            "file_sha256": file_sha,
             "prev_draft_hash": prev_draft_hash, "passages": int(manifest.get("count", 0)),
             "owner": cfg["principal"], "writer": writer, "path": final_cart}
 
@@ -577,6 +590,7 @@ def cartridge_drafts(name: str) -> dict:
         "owner": first.get("principal"),
         "drafts": [{"draft_no": e["payload"]["draft_no"],
                     "draft_hash": e["payload"]["draft_hash"],
+                    "file_sha256": e["payload"].get("file_sha256"),
                     "prev_draft_hash": e["payload"].get("prev_draft_hash"),
                     "writer": e.get("writer"),
                     "identity_source": e["payload"].get("identity_source"),
@@ -611,13 +625,14 @@ def reply(op: str, fn, *args, **kwargs) -> tuple[str, dict, int]:
         return _meta_line(op, "error", reason="exception") + "\n" + msg, \
             {"status": "error", "reason": "exception", "error": msg}, 500
     env = {"status": "ok", **result}
-    summary = {k: result[k] for k in ("cartridge", "draft_no", "draft_hash") if k in result}
+    summary = {k: result[k] for k in ("cartridge", "draft_no", "draft_hash", "file_sha256")
+               if k in result}
     lines = [_meta_line(op, "ok", **summary)]
     if op == "cartridge_drafts":
         lines.append(f"{result['cartridge']}: {len(result['drafts'])} draft(s), owner "
                      f"{result['owner']}.")
         for d in result["drafts"]:
-            lines.append(f"  draft {d['draft_no']}  {d['draft_hash'][:16]}…  "
+            lines.append(f"  draft {d['draft_no']}  {d['draft_hash'][:34]}…  "
                          f"{d['passages']} passages  by {d['writer']}")
     else:
         lines.append(f"{op}: {result['cartridge']} is at draft {result['draft_no']} "
