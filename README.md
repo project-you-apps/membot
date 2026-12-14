@@ -184,6 +184,7 @@ needed to **recompute it independently** comes back with the results.
 | `bm25_tokenizer` | a version string for how text is split into terms. ⛔ A verifier who tokenizes differently gets a different number and cannot tell our bug from theirs |
 | `bm25_over` | **which string was scored.** Currently `stored_passage_text` |
 | `bm25_over_snippets` | `true` on a split cart, where only snippets are resident, so the statistics describe snippets rather than whole passages |
+| `bm25_full_corpus` | ⭐⭐ `true` when BM25 could see **every passage**; `false` when the cartridge exceeded the in-memory index budget and BM25 could only reorder the passages dense search already surfaced |
 
 ⚠ **`bm25_over` deserves the extra sentence.** Search results carry a *rendered* view of a
 passage and a truncated snippet, and the score was computed over neither — it was computed over
@@ -207,6 +208,13 @@ On `/api/search` and `/v1/search`:
 | `cosine` | semantic similarity alone |
 | `hamming` | the binary signature alone |
 | `bm25` | the weighted sparse score |
+
+⭐⭐ **`rank_by="bm25"` also widens what is eligible, and that is the point.** Candidates are
+otherwise chosen by dense similarity, so every other ordering reshuffles the passages the
+embedder already liked — which means a passage carrying your exact term but sitting outside that
+shortlist could not be returned at all. Asking for BM25 unions the dense shortlist with the best
+BM25 matches **across the whole cartridge**. ⇒ Check `bm25_full_corpus` to know whether that
+reached everything.
 
 ⓘ `score` always means the same quantity whatever you order by. **Only the order changes.** A
 result whose chosen component is missing sorts last rather than being dropped — on a
