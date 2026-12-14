@@ -90,6 +90,14 @@ python membot_server.py --transport http --port 8000 --writable
 **stdio** is JSON-RPC over stdin/stdout. **HTTP** serves Streamable HTTP at
 `http://{host}:{port}/mcp`.
 
+**The embedding model loads at startup, not on the first search.** Loading it takes several
+seconds (measured on a desktop CPU: about 5), and on HTTP a search that has to load it holds up
+every other request while it does. So an HTTP server loads the model before it starts listening,
+and its first search is as fast as the rest. Over stdio the model loads in the background
+instead, so the agent that launched Membot is not kept waiting for its handshake. The log says
+which happened and how long it took. `MEMBOT_WARM_EMBEDDER=0` turns this off, for a test harness
+that never searches.
+
 > ⚠ **Read [Security posture](#security-posture) before exposing an HTTP server to anything but
 > loopback.** The API key and rate limit do not cover every route.
 

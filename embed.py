@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 
 import numpy as np
 
@@ -114,16 +115,27 @@ def _embed_via_ollama(text: str) -> np.ndarray:
         return np.array(data["embeddings"][0], dtype=np.float32)
 
 
+_embed_model_lock = threading.Lock()
+
+
 def _get_embed_model():
-    """Lazy-load SentenceTransformer (same model Studio uses to build cartridges)."""
+    """Lazy-load SentenceTransformer (same model Studio uses to build cartridges).
+
+    ⚠ Locked, because the stdio server warms the model on a background thread
+      (see "WARM AT STARTUP" below). A search that arrives mid-load waits for that
+      load instead of starting a second copy of a model that weighs hundreds of MB.
+    """
     global _embed_model
-    if _embed_model is None:
-        log.info("Loading SentenceTransformer nomic-embed-text-v1.5 ...")
-        from sentence_transformers import SentenceTransformer
-        _embed_model = SentenceTransformer(
-            "nomic-ai/nomic-embed-text-v1.5", trust_remote_code=True
-        )
-        log.info("SentenceTransformer ready")
+    if _embed_model is not None:
+        return _embed_model
+    with _embed_model_lock:
+        if _embed_model is None:
+            log.info("Loading SentenceTransformer nomic-embed-text-v1.5 ...")
+            from sentence_transformers import SentenceTransformer
+            _embed_model = SentenceTransformer(
+                "nomic-ai/nomic-embed-text-v1.5", trust_remote_code=True
+            )
+            log.info("SentenceTransformer ready")
     return _embed_model
 
 
@@ -166,3 +178,80 @@ def active_backend() -> str:
     if _resolved_backend is None:
         _resolved_backend = _resolve_embed_backend()
     return _resolved_backend
+
+
+# ============================================================
+# WARM AT STARTUP
+# ============================================================
+#
+# The model loads LAZILY: before this, nothing touched it until the first search. So
+# the first search after every start paid for importing PyTorch and sentence-
+# transformers and reading the model's weights (plus downloading them, on a machine that
+# never ran it). That is several seconds on a desktop and far more on a small CPU host.
+#
+# ⛔ And it was worse than one slow search. /api/search and /v1/search are `async`
+#   and embed ON THE EVENT LOOP (see "SEARCH CONCURRENCY (S7)" in membot_server.py),
+#   so while the first search loaded the model EVERY other request waited too:
+#   status, mounts, other searches. A client saw a hung server, not a slow query.
+#
+# So the server now loads the model and embeds one string at startup. On by default;
+# MEMBOT_WARM_EMBEDDER=0 turns it off (a test harness that never searches, say). It is
+# never fatal: if warming fails, the server starts anyway and the first search loads
+# the model as before.
+#
+# ⚠ HOW depends on the transport:
+#   HTTP   warms BEFORE listening. Startup takes those seconds instead of a user, and no
+#          request can arrive while the model loads.
+#   stdio  warms on a BACKGROUND THREAD. The MCP client is waiting on its handshake
+#          while we start, and a client with a short startup timeout would give up on a
+#          server that spent several seconds loading a model first. A search that
+#          arrives mid-load waits on _embed_model_lock rather than loading a second copy.
+
+WARM_ENV = "MEMBOT_WARM_EMBEDDER"
+_WARM_TEXT = "warm-up"
+
+
+def warm() -> dict:
+    """Load the embedding backend now and embed one short string.
+
+    Embedding a string, not just loading the model, is deliberate: the first forward
+    pass also pays one-time costs (kernel selection, Ollama loading the model into
+    memory), and those are part of what the first real search would otherwise wait for.
+    """
+    import time
+    t0 = time.time()
+    backend = active_backend()
+    embed_text(_WARM_TEXT, prefix="search_query")
+    return {"backend": backend, "seconds": round(time.time() - t0, 2)}
+
+
+def warm_at_startup(environ=None) -> dict:
+    """The server's startup hook. Returns what happened, so the caller can log it.
+
+    {"warmed": False, "reason": "disabled"}             MEMBOT_WARM_EMBEDDER=0
+    {"warmed": False, "reason": "failed", "error": ...}  warming raised; not fatal
+    {"warmed": True, "backend": ..., "seconds": ...}     the model is ready
+    """
+    env = os.environ if environ is None else environ
+    if str(env.get(WARM_ENV, "1")).strip().lower() in ("0", "false", "no", "off"):
+        return {"warmed": False, "reason": "disabled"}
+    try:
+        out = warm()
+    except Exception as e:  # never fatal: the first search loads it instead
+        return {"warmed": False, "reason": "failed", "error": f"{type(e).__name__}: {e}"}
+    out["warmed"] = True
+    return out
+
+
+def warm_in_background(on_done=None, environ=None) -> threading.Thread:
+    """stdio's version: warm on a daemon thread, report through `on_done(result)`."""
+    def _run():
+        result = warm_at_startup(environ)
+        if on_done is not None:
+            try:
+                on_done(result)
+            except Exception:
+                pass  # a logging callback must never take the thread down noisily
+    t = threading.Thread(target=_run, name="membot-warm-embedder", daemon=True)
+    t.start()
+    return t

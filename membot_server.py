@@ -13620,6 +13620,26 @@ if __name__ == "__main__":
                          f"{embed._embed_backend!r} selected SentenceTransformer.")
     except Exception as e:
         log.warning(f"Embedding backend could not be resolved at startup: {e}")
+
+    # Load the model at startup, so the first search does not stall the server.
+    #   Why, and why HTTP and stdio do it differently: embed.py, "WARM AT STARTUP".
+    def _report_warm(_warm):
+        if _warm.get("warmed"):
+            log.info(f"Embedding model warmed at startup: {_warm['backend']}, "
+                     f"{_warm['seconds']}s. The first search will not wait for it.")
+        elif _warm.get("reason") == "disabled":
+            log.info(f"Embedding model NOT warmed ({embed.WARM_ENV}=0): the first "
+                     "search will load it, and stall other requests while it does.")
+        else:
+            log.warning(f"Embedding model could not be warmed at startup "
+                        f"({_warm.get('error')}). Running anyway; the first search will load it.")
+
+    if args.transport == "stdio":
+        log.info("Warming the embedding model in the background (stdio: the handshake does not wait).")
+        embed.warm_in_background(on_done=_report_warm)
+    else:
+        _report_warm(embed.warm_at_startup())
+
     if _server_config["read_only"]:
         log.info("READ-ONLY mode (default): memory_store and save_cartridge disabled. Use --writable to enable.")
     else:

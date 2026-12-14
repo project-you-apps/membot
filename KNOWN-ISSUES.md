@@ -4,7 +4,7 @@ Current limits, kept here rather than in commit messages so they can be correcte
 stop being true. Each entry says what the limit is and what it means for you, not when it was
 discovered.
 
-⚠ Last reviewed: 2026-12-13.
+⚠ Last reviewed: 2026-12-14.
 
 ---
 
@@ -45,6 +45,16 @@ ranks only the dense shortlist.
 ⇒ There is deliberately **no partial index**: the table is dropped entirely rather than left
 covering part of the cartridge, because a half-index would make retrieval silently blind to the
 rest while looking complete. Document-sized cartridges are well inside the budget.
+
+**On HTTP, searches run one at a time, and a slow one holds up other requests.** `/api/search`
+and `/v1/search` turn the query into a vector on the server's main loop, so while one search
+runs, status checks, mounts and other searches wait. The worst case used to be the first search,
+which also loaded the model; the model now loads at startup, so that case is gone. An ordinary
+search takes milliseconds, so this only shows under heavy concurrent use.
+
+⇒ Mount a cartridge once and search it many times; mounting for every search adds the load to
+every search. Moving searches off the main loop is planned, and it has to come with a limit on
+how many run at once, so that more throughput does not become an out-of-memory risk.
 
 ---
 
