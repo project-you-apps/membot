@@ -144,7 +144,7 @@ async def _rcv():
     return {"type": "http.request", "body": b""}
 
 asyncio.run(with_key({"type": "http", "method": "GET", "path": "/api/status",
-                      "headers": [], "client": ("1.2.3.4", 1)}, _rcv, _cap))
+                      "headers": [], "client": ("127.0.0.1", 1)}, _rcv, _cap))
 hdrs = dict(sent[0]["headers"])
 check("A8 401 carries WWW-Authenticate and a CORS allow-origin",
       hdrs.get(b"www-authenticate", b"").startswith(b"Bearer")
