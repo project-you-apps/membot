@@ -1,0 +1,48 @@
+# Membot beside your own application, on a private network with no internet access.
+# Copy to docker-compose.yml and adjust. Andy Grossberg and Claude, 2026-12-14.
+#
+#   MEMBOT_API_KEY=... MEMBOT_PRINCIPAL="Jane Doe" docker compose up -d
+#
+# Your application reaches Membot at http://membot:8000 and sends the key on every call:
+#   Authorization: Bearer <key>     (or   X-API-Key: <key>)
+
+services:
+  membot:
+    image: membot:latest
+    build: .
+    environment:
+      # Required. The server is writable and listens on the private network, so it refuses
+      # to start without a key, and the key guards every route.
+      MEMBOT_API_KEY: ${MEMBOT_API_KEY:?set MEMBOT_API_KEY}
+      # Agent-facing cart creation (README, "Creating carts from an agent"). Remove both
+      # lines to keep creation off.
+      MEMBOT_ALLOW_CREATE: "1"
+      MEMBOT_PRINCIPAL: ${MEMBOT_PRINCIPAL:?set MEMBOT_PRINCIPAL, the person accountable for created carts}
+    volumes:
+      - membot-cartridges:/data/cartridges   # the carts, plus their drafts and registry
+      - membot-runtime:/data/runtime         # logs and other runtime files
+      - intake:/data/import:ro               # files your app collects; Membot only reads them
+    networks: [private]
+    # No `ports:` on purpose. Publishing the port puts Membot on the host's network.
+    restart: unless-stopped
+
+  your-app:
+    image: your-app:latest
+    environment:
+      MEMBOT_URL: http://membot:8000
+      MEMBOT_API_KEY: ${MEMBOT_API_KEY}
+    volumes:
+      - intake:/intake                       # your app writes here; Membot sees /data/import
+    networks: [private]
+    depends_on:
+      membot:
+        condition: service_healthy
+
+networks:
+  private:
+    internal: true    # no route to the internet, for either service
+
+volumes:
+  membot-cartridges:
+  membot-runtime:
+  intake:

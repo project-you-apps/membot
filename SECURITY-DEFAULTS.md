@@ -129,18 +129,23 @@ Only `--writable` is consulted. `--read-only` is accepted, is the argparse defau
 effect on anything. A unit file containing it looks like it is asserting a posture it merely
 inherits. ⇒ **To be sure a server is read-only, confirm `--writable` is absent.**
 
-### 2 · The API key is enforced at the MCP layer
+### 2 · The API key covers every HTTP route, from 2026-12-14
 
-`MEMBOT_API_KEY` is checked where MCP tool calls are handled. **Do not assume it covers every HTTP
-path the process serves.** ⇒ If the process is reachable from anything but loopback, put a reverse
-proxy in front of it and expose only the MCP endpoint. Treat the key as one layer, not the
-boundary.
+Until 2026-12-14, `MEMBOT_API_KEY` was checked only where MCP tool calls are handled, so `/api`
+and `/v1` answered without it. ⛔ That also made the startup refusal below a false assurance: a
+writable, exposed server refused to start without a key, and setting one satisfied the check
+while leaving the routes clients actually call open.
 
-### 3 · Only `Authorization: Bearer` is honored
+Now the key is checked in front of the whole HTTP app (`http_auth.py`). Open without it:
+`/v1/health`, the viewer page `/app`, `/downloads/mempack_local_agent.py`, and CORS preflights.
+⇒ **On an older revision with a key set, assume `/api` and `/v1` are open**, and upgrade or
+proxy. The 60 per minute rate limit still applies to MCP tool calls only.
 
-`X-API-Key` is ignored, and a request sent that way is rejected with nothing indicating the header
-was the problem. ⇒ A client that "has the key" and still gets rejected is usually sending the
-wrong header.
+### 3 · Both `Authorization: Bearer` and `X-API-Key` are honored
+
+From 2026-12-14. Before that only `Bearer` worked, and a request sending `X-API-Key` was rejected
+with nothing saying the header was the problem. A refusal now says `missing_api_key` or
+`invalid_api_key`, so "wrong header" and "wrong key" can be told apart.
 
 ### 4 · The committed unit file is not the running unit file
 

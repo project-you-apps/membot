@@ -29,7 +29,7 @@ stories, for one unchanged server. Every recipe below was run on 2026-12-06; whe
 |---|---|---|
 | listening socket | **none** | yes — ⚠ *loopback is not authentication*; any process on the machine can reach it |
 | lifetime | dies with the client | runs until stopped — ⛔ a **writable** one left up is a standing write target |
-| auth | not needed; there is nothing to reach | one shared bearer token (`MEMBOT_API_KEY`) if set |
+| auth | not needed; there is nothing to reach | one shared key (`MEMBOT_API_KEY`) if set, on every route |
 
 ### 2 · Confinement — one env var, and it is not a filter
 
@@ -128,9 +128,12 @@ such a flow to find.
 
 ## Recipe 4 · Anything over REST — http
 
-For clients that speak HTTP but not MCP, the REST bridge exposes search, store and mount.
-Set `MEMBOT_API_KEY` and send it as a bearer token. ⚠ Without a key there is no auth at all
-beyond the loopback bind.
+For clients that speak HTTP but not MCP, use the server's own `/v1` routes (search, notes,
+cart creation) or `/api`, started with `--transport http`. Set `MEMBOT_API_KEY` and send it as
+`Authorization: Bearer <key>` or `X-API-Key: <key>`; it covers every route.
+
+⚠ The separate REST bridge (`membot_rest_bridge.py`) has **no authentication, and
+`MEMBOT_API_KEY` does not give it any** (SECURITY-DEFAULTS.md). Keep it on loopback.
 
 ---
 

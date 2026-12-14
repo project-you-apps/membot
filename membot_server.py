@@ -11524,7 +11524,8 @@ def _setup_http_middleware(api_key: str | None):
                     from fastmcp.exceptions import ToolError
                     raise ToolError("Access denied: missing Bearer token")
                 token = auth_header.removeprefix("Bearer ").strip()
-                if token != api_key:
+                import hmac as _hmac
+                if not _hmac.compare_digest(token.encode(), api_key.encode()):
                     from fastmcp.exceptions import ToolError
                     log.warning(f"Auth failed from {client_ip}")
                     raise ToolError("Access denied: invalid API key")
@@ -13623,7 +13624,9 @@ if __name__ == "__main__":
 
     # Load the model at startup, so the first search does not stall the server.
     #   Why, and why HTTP and stdio do it differently: embed.py, "WARM AT STARTUP".
-    def _report_warm(_warm):
+    def _report_warm(_warm, strict=False):
+        if strict and not _warm.get("warmed"):
+            return  # the caller logs the refusal; "running anyway" would contradict it
         if _warm.get("warmed"):
             log.info(f"Embedding model warmed at startup: {_warm['backend']}, "
                      f"{_warm['seconds']}s. The first search will not wait for it.")
@@ -13634,7 +13637,16 @@ if __name__ == "__main__":
             log.warning(f"Embedding model could not be warmed at startup "
                         f"({_warm.get('error')}). Running anyway; the first search will load it.")
 
-    if args.transport == "stdio":
+    if embed.warm_required():
+        # Strict: synchronous on every transport, and a failure stops the server.
+        _warm = embed.warm_at_startup()
+        _report_warm(_warm, strict=True)
+        if not _warm.get("warmed"):
+            log.error(f"REFUSING TO START: {embed.WARM_ENV}=required and the embedding model "
+                      f"could not be loaded ({_warm.get('error')}). In an offline image this "
+                      "means the model was not built into it; every search would fail.")
+            sys.exit(6)
+    elif args.transport == "stdio":
         log.info("Warming the embedding model in the background (stdio: the handshake does not wait).")
         embed.warm_in_background(on_done=_report_warm)
     else:
@@ -13881,4 +13893,17 @@ if __name__ == "__main__":
         #   banner has a person in a terminal looking at it and stays.
         mcp.run(transport="stdio", show_banner=False)
     else:
-        mcp.run(transport=args.transport, host=args.host, port=args.port)
+        # ⭐ The key guards EVERY HTTP route, not only MCP tool calls: http_auth.py.
+        #   Without this, /api and /v1 answered without a key on a server that had one,
+        #   and the A1 startup refusal above was satisfied by a key that guarded nothing
+        #   a client of those routes would call.
+        _http_middleware = []
+        _key = os.environ.get("MEMBOT_API_KEY")
+        if _key:
+            from starlette.middleware import Middleware as _ASGIMiddleware
+            import http_auth
+            _http_middleware.append(_ASGIMiddleware(http_auth.ApiKeyMiddleware, api_key=_key))
+            log.info("HTTP auth: every route requires the key except "
+                     + ", ".join(sorted(http_auth.OPEN_PATHS)) + " and CORS preflights.")
+        mcp.run(transport=args.transport, host=args.host, port=args.port,
+                middleware=_http_middleware or None)

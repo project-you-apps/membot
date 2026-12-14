@@ -1,0 +1,23 @@
+# Exact versions for the Docker image: the set the test suite passes on (2026-12-14).
+#
+# requirements.txt says what Membot needs (fastmcp>=2.0.0 and so on). Left unpinned, a build
+# takes whatever is newest that day: the first build of this image installed fastmcp 4.2.9,
+# two major versions past anything tested, and a PyTorch release whose compiled files failed
+# to import. An image is a release, so it is built from the tested set, and moving a version
+# here is a decision made with the suite, not a side effect of the build date.
+#
+# Used as:  pip install -r requirements.txt -c constraints-docker.txt
+# torch is installed separately, from the CPU index, at the version below.
+fastmcp==2.14.5
+mcp==1.26.0
+torch==2.9.1
+sentence-transformers==5.2.0
+transformers==4.57.3
+tokenizers==0.22.2
+safetensors==0.7.0
+huggingface-hub==0.36.0
+numpy==2.2.0
+einops==0.8.1
+truststore==0.10.4
+starlette==0.46.2
+uvicorn==0.40.0

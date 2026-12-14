@@ -210,6 +210,19 @@ def active_backend() -> str:
 WARM_ENV = "MEMBOT_WARM_EMBEDDER"
 _WARM_TEXT = "warm-up"
 
+# ⛔ STRICT MODE, MEMBOT_WARM_EMBEDDER=required. For a deployment where "the model is
+#   missing" must be a startup failure, not a first-search failure: an offline container,
+#   where the model is baked into the image and nothing can be downloaded. There a
+#   never-fatal warm-up would start a server whose first search fails, which is exactly
+#   what the image was built to prevent. With `required`, the server warms synchronously
+#   on ANY transport and refuses to start if it cannot.
+
+
+def warm_required(environ=None) -> bool:
+    """True when MEMBOT_WARM_EMBEDDER=required: failing to warm must stop the server."""
+    env = os.environ if environ is None else environ
+    return str(env.get(WARM_ENV, "")).strip().lower() == "required"
+
 
 def warm() -> dict:
     """Load the embedding backend now and embed one short string.

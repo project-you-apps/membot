@@ -83,7 +83,7 @@ python membot_server.py --transport http --port 8000 --writable
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--transport` | `stdio` | `stdio`, `http`, or `sse` |
-| `--host` | `127.0.0.1` | Bind address (HTTP/SSE) — **loopback only by default.** ⛔ `0.0.0.0` accepts connections from anything that can route to the box, and the API key does not cover every route |
+| `--host` | `127.0.0.1` | Bind address (HTTP/SSE) — **loopback only by default.** ⛔ `0.0.0.0` accepts connections from anything that can route to the box. Writable on a non-loopback address refuses to start without `MEMBOT_API_KEY` |
 | `--port` | `8000` | Listen port (HTTP/SSE) |
 | `--writable` | off | Enables `memory_store` and `save_cartridge` |
 
@@ -96,10 +96,12 @@ every other request while it does. So an HTTP server loads the model before it s
 and its first search is as fast as the rest. Over stdio the model loads in the background
 instead, so the agent that launched Membot is not kept waiting for its handshake. The log says
 which happened and how long it took. `MEMBOT_WARM_EMBEDDER=0` turns this off, for a test harness
-that never searches.
+that never searches. `MEMBOT_WARM_EMBEDDER=required` does the opposite: the server refuses to
+start if it cannot load the model, which is what an offline container wants (see
+[DOCKER.md](DOCKER.md)).
 
 > ⚠ **Read [Security posture](#security-posture) before exposing an HTTP server to anything but
-> loopback.** The API key and rate limit do not cover every route.
+> loopback.** The key covers every route; the rate limit covers MCP tool calls only.
 
 ### If HTTPS fails but your browser works
 
@@ -368,14 +370,22 @@ every other write route.
 
 Stated plainly, because the previous version of this file was wrong about it.
 
-**What the API key covers.** `MEMBOT_API_KEY` and the 60 req/min rate limit are enforced in the
-MCP protocol hook, which means they apply to **`/mcp` tool calls only**. ⛔ The server also serves
-REST routes under `/api/*`, `/depot/*` and `/app` as ordinary HTTP endpoints — **those get
-neither the key check nor the rate limit.** ⚠ The middleware reads `Authorization: Bearer <key>`
-only; `X-API-Key` is ignored.
+**What the API key covers.** When `MEMBOT_API_KEY` is set, **every HTTP route requires it**:
+`/mcp`, everything under `/api` and `/v1`, and `/depot`. Send it as `Authorization: Bearer <key>`
+or `X-API-Key: <key>`; a missing or wrong key gets a 401 with a JSON reason. Only four things
+stay open: `/v1/health` (a health check must work without credentials), the viewer page `/app`
+(it holds no data, and every call it makes needs the key), the published script under
+`/downloads/`, and CORS preflight requests. Anything else, including routes added later, is
+guarded by default.
 
-⇒ **Do not expose an HTTP Membot to an untrusted network.** If you need remote access, proxy
-`/mcp` and block the rest.
+⚠ Until 2026-12-14 the key was checked on MCP tool calls only, so `/api` and `/v1` answered
+without it. If you run an older revision with a key set, those routes are open.
+
+**What the rate limit covers.** The 60 requests per minute limit still applies to `/mcp` tool
+calls only.
+
+⇒ The key is one shared secret, not per-user access. For anything beyond a private network,
+put a reverse proxy with TLS in front of Membot.
 
 **How identity works.** The seat is resolved rather than accepted:
 

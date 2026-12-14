@@ -171,12 +171,80 @@ check("W6 background warm disabled loads nothing",
 src = open(os.path.join(HERE, "membot_server.py"), encoding="utf-8").read()
 i_warm_sync = src.find("embed.warm_at_startup()")
 i_warm_bg = src.find("embed.warm_in_background(")
-i_listen = src.find("mcp.run(transport=args.transport, host=args.host, port=args.port)")
+i_listen = src.find("mcp.run(transport=args.transport, host=args.host, port=args.port,")
 check("W7a HTTP path warms synchronously", i_warm_sync > 0)
 check("W7b stdio path warms in the background", i_warm_bg > 0)
 check("W7c both happen before the server starts listening",
       0 < i_warm_sync < i_listen and 0 < i_warm_bg < i_listen,
       (i_warm_sync, i_warm_bg, i_listen))
+
+# W8: strict mode is recognised, and only by its exact value -------------------------
+check("W8a 'required' is strict", embed.warm_required({embed.WARM_ENV: "required"}))
+check("W8b ' REQUIRED ' is strict", embed.warm_required({embed.WARM_ENV: " REQUIRED "}))
+for v in ("1", "0", "", "true", "requires"):
+    check(f"W8c {v!r} is not strict", not embed.warm_required({embed.WARM_ENV: v}))
+check("W8d unset is not strict", not embed.warm_required({}))
+reset()
+r = embed.warm_at_startup(environ={embed.WARM_ENV: "required"})
+check("W8e 'required' still warms (it is not read as 'off')", r.get("warmed") is True, r)
+
+# W9: a REAL server in strict mode, offline, with NO model -> refuses to start ------
+#   and the control: the same strict server WITH the model starts and is healthy.
+#   This is the promise made for the offline container: a missing model is a startup
+#   failure, not a first-search failure.
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import urllib.request  # noqa: E402
+
+if os.environ.get("MEMBOT_TEST_SKIP_SERVER") != "1":
+    empty_cache = tempfile.mkdtemp(prefix="membot-empty-hf-")
+    env = dict(os.environ)
+    env.update({"MEMBOT_WARM_EMBEDDER": "required", "MEMBOT_EMBED_BACKEND": "st",
+                "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+                "HF_HOME": empty_cache, "HF_HUB_CACHE": empty_cache,
+                "SENTENCE_TRANSFORMERS_HOME": empty_cache,
+                "CUDA_VISIBLE_DEVICES": "-1", "PYTHONIOENCODING": "utf-8"})
+    env.pop("MEMBOT_TEST_MUTATE", None)
+    pr = subprocess.run([sys.executable, "membot_server.py", "--transport", "http",
+                         "--host", "127.0.0.1", "--port", "8291"],
+                        cwd=HERE, env=env, capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=180)
+    out = pr.stdout + pr.stderr
+    check("W9a strict + offline + no model: the server EXITS with code 6",
+          pr.returncode == 6, (pr.returncode, out[-300:]))
+    check("W9b and says why", "REFUSING TO START" in out and "required" in out, out[-300:])
+    check("W9b2 and does not ALSO say it is running anyway", "Running anyway" not in out)
+
+    env2 = dict(os.environ)
+    # Offline, as the container runs. Online, the model library checks huggingface.co for
+    # updates first, and on a machine behind TLS interception that check fails and takes
+    # the load down with it -- a network failure, not a missing model.
+    env2.update({"MEMBOT_WARM_EMBEDDER": "required", "MEMBOT_EMBED_BACKEND": "st",
+                 "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+                 "CUDA_VISIBLE_DEVICES": "-1", "PYTHONIOENCODING": "utf-8"})
+    env2.pop("MEMBOT_TEST_MUTATE", None)
+    lf = open(os.path.join(empty_cache, "control.log"), "w", encoding="utf-8")
+    p = subprocess.Popen([sys.executable, "membot_server.py", "--transport", "http",
+                          "--host", "127.0.0.1", "--port", "8290"],
+                         cwd=HERE, env=env2, stdout=lf, stderr=subprocess.STDOUT)
+    healthy = False
+    t0 = time.time()
+    while time.time() - t0 < 180 and p.poll() is None:
+        try:
+            urllib.request.urlopen("http://127.0.0.1:8290/v1/health", timeout=2).read()
+            healthy = True
+            break
+        except Exception:
+            time.sleep(0.5)
+    p.terminate()
+    try:
+        p.wait(timeout=15)
+    except Exception:
+        p.kill()
+    lf.close()
+    check("W9c control: strict WITH the model starts and is healthy", healthy)
+else:
+    print("SKIP  W9 (MEMBOT_TEST_SKIP_SERVER=1)")
 
 print()
 print(f"{_passes} passed, {len(_fails)} failed")

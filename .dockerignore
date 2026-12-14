@@ -1,0 +1,21 @@
+# The build context should be a clean export of the committed tree (see DOCKER.md), so most
+# of this is a second line of defense. It exists so that building from a working folder by
+# mistake cannot copy local cartridges, caches, logs or keys into an image.
+.git
+**/__pycache__
+*.pyc
+cartridges
+gutenberg_cache
+data
+logs
+*.log
+*.npz
+*.pkl
+*.jsonl
+*.tmp
+.env
+.env.*
+tests
+vision/test_carts
+droplet-snapshot-*
+manifest-backup-*
