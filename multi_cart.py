@@ -665,7 +665,8 @@ def unmount_all() -> int:
 # at runtime. It updates the in-memory state AND persists to disk.
 
 def imprint_with_meta(cart_id: str, text: str,
-                      per_pattern_meta: Optional[dict] = None) -> dict:
+                      per_pattern_meta: Optional[dict] = None,
+                      writer: str = "") -> dict:
     """Imprint a single new pattern into an already-mounted cart.
 
     Embeds the text via the existing embedding pipeline, appends it to the
@@ -738,7 +739,7 @@ def imprint_with_meta(cart_id: str, text: str,
 
     # 5. Persist to disk — re-save the cart with the new pattern.
     #    We use the same on-disk format the cart was loaded from.
-    _persist_cart(state, per_pattern_meta_addition=per_pattern_meta)
+    _persist_cart(state, per_pattern_meta_addition=per_pattern_meta, writer=writer)
 
     elapsed_ms = (time.time() - t0) * 1000
     log.info(
@@ -754,7 +755,8 @@ def imprint_with_meta(cart_id: str, text: str,
     }
 
 
-def _persist_cart(state: dict, per_pattern_meta_addition: Optional[dict] = None) -> None:
+def _persist_cart(state: dict, per_pattern_meta_addition: Optional[dict] = None,
+                  writer: str = "") -> None:
     """Re-save a mounted cart to disk after an in-memory mutation.
 
     Reads the existing on-disk cart to preserve fields we don't track in memory
@@ -817,17 +819,19 @@ def _persist_cart(state: dict, per_pattern_meta_addition: Optional[dict] = None)
         save_kwargs["version"] = existing["version"]
 
     # per_pattern_meta — load existing, append the new entry, re-encode
+    # ⛔⛔ WAS A ONE-ENCODING PARSER (JSON string only). Given the cart builder's 1-d
+    #   list-of-dicts form it failed, logged a warning, and padded with {} -- ERASING
+    #   every passage's provenance on any builder-made cart a Membox agent wrote to.
+    #   Found 2026-12-13. ⇒ The shared decoder handles every encoding in the wild.
     existing_meta_list: list = []
     if "per_pattern_meta" in existing_keys:
-        try:
-            raw = existing["per_pattern_meta"]
-            s = raw.item() if raw.ndim == 0 else str(raw)
-            parsed = json.loads(s)
-            if isinstance(parsed, list):
-                existing_meta_list = parsed
-        except Exception as e:
-            log.warning(f"[multi_cart] _persist_cart: could not parse existing per_pattern_meta: {e}")
-            existing_meta_list = []
+        from cart_io import decode_per_pattern_meta
+        decoded = decode_per_pattern_meta(existing["per_pattern_meta"])
+        if decoded is None:
+            log.warning("[multi_cart] _persist_cart: existing per_pattern_meta could not be "
+                        "decoded; new entries start from empty records")
+        else:
+            existing_meta_list = decoded
 
     # Pad existing meta list with empty dicts if it's shorter than the texts
     # (this handles the case where the cart has more patterns than meta entries)
@@ -840,6 +844,15 @@ def _persist_cart(state: dict, per_pattern_meta_addition: Optional[dict] = None)
 
     # Re-encode as JSON string in a 0-d object array (matches the Cart Builder format)
     save_kwargs["per_pattern_meta"] = np.array(json.dumps(existing_meta_list), dtype=object)
+
+    # ⛔⛔ KEEP EVERY MEMBER THIS FUNCTION DOES NOT RECOMPUTE. It used to keep only
+    #   hippocampus, pattern0 and version, so anything else in the cart -- including
+    #   `source_hashes`, the raw-file provenance create_cartridge stores INSIDE the cart
+    #   so a future seal covers it -- was silently dropped by the first Membox write.
+    #   Found 2026-12-13. Dropping is the dangerous default; keeping is the safe one.
+    for _k in existing_keys:
+        if _k not in save_kwargs:
+            save_kwargs[_k] = existing[_k]
 
     # 2. Atomically write the updated cart
     np.savez_compressed(cart_path, **save_kwargs)
@@ -865,5 +878,20 @@ def _persist_cart(state: dict, per_pattern_meta_addition: Optional[dict] = None)
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "rebuilt_by": "multi_cart.imprint_with_meta",
     }
+    # ⛔ Carry forward owner, briefing and draft history. Without this a Membox imprint
+    #   erased the owner of a cart made by create_cartridge (found 2026-12-13).
+    from cart_io import carry_forward_manifest
+    carry_forward_manifest(manifest_path, manifest)
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
+
+    # ⭐ No bypass: if create_cartridge made this cart, this write is its next draft.
+    #   Without it the draft chain broke and the next add_to_cartridge was refused as
+    #   "modified outside this tool" (found by a third-party test 2026-12-13).
+    try:
+        import cart_create
+        rec = cart_create.record_external_write(cart_path, writer, "membox_imprint")
+        if rec and rec.get("error"):
+            log.warning(f"[multi_cart] draft NOT recorded for {cart_path}: {rec['error']}")
+    except Exception as e:                                          # noqa: BLE001
+        log.warning(f"[multi_cart] draft NOT recorded for {cart_path}: {e}")

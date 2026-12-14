@@ -548,14 +548,22 @@ def add_to_cartridge(name: str, texts=None, files=None, *, writable: bool, write
     with np.load(final_cart, allow_pickle=True) as old:
         old_emb = np.asarray(old["embeddings"], dtype=np.float32)
         old_texts = [str(t) for t in old["passages"]]
-        old_meta = list(old["per_pattern_meta"]) if "per_pattern_meta" in old.files else None
+        # ⭐ Any encoding in the wild: Membox writes a JSON string in a 0-d array, the
+        #   builder a 1-d list. Assuming one crashed on the other (found 2026-12-13).
+        old_meta = cart_io.decode_per_pattern_meta(old["per_pattern_meta"]) \
+            if "per_pattern_meta" in old.files else None
         old_sh = [json.loads(s) for s in old["source_hashes"]] \
             if "source_hashes" in old.files else []
     emb, ptexts, meta, records = build_passages(sources, embed_fn,
                                                 passage_offset=len(old_texts))
     all_emb = np.vstack([old_emb.reshape(-1, EMBED_DIM), emb]) if len(old_texts) else emb
     all_texts = old_texts + ptexts
-    all_meta = (old_meta or []) + meta if (old_meta is not None or not old_texts) else None
+    # ⭐ Positional: one record per passage. Pad (or trim) what came off disk to the
+    #   passage count, so an undecodable or short array never drops ALL provenance and
+    #   never misattributes a passage to its neighbour's source.
+    old_meta = list(old_meta or [])[:len(old_texts)]
+    old_meta += [{}] * (len(old_texts) - len(old_meta))
+    all_meta = old_meta + meta
     all_records = old_sh + records
 
     tmpdir = tempfile.mkdtemp(prefix=f".creating-{name}-", dir=cart_io.default_save_dir())
@@ -577,6 +585,69 @@ def add_to_cartridge(name: str, texts=None, files=None, *, writable: bool, write
                          last["payload"]["draft_hash"], records)
 
 
+def record_external_write(cart_path: str, writer: str, via: str, *,
+                          surface: str = "MCP", identity_source: str = "default") -> dict | None:
+    """Record a draft when ANOTHER Membot door rewrote a registered cart.
+
+    ⛔⛔ THE GAP THIS CLOSES, found by a third-party test 2026-12-13. create_cartridge
+      assumed it was the only door that writes to its carts. A Membox imprint (and
+      equally a save_cartridge or /api/copy) rewrote the file, so its bytes no longer
+      matched the last recorded draft, and the next add_to_cartridge was refused as
+      "modified outside this tool" -- our tamper check firing on a legitimate Membot
+      write. ⇒ The journal's own rule: one record per mutation, no bypass. Every door
+      that writes a registered cart calls this, and the draft chain stays complete.
+
+    Returns the new draft, or None when the cart is not one create_cartridge made
+    (nothing to record). ⛔ Never raises into the caller: the caller's write has already
+    happened and must not be reported as failed. A failure is RETURNED as
+    {"error": ...} so the caller can say "INCOMPLETE" rather than "ok".
+    """
+    try:
+        base = os.path.basename(cart_path or "")
+        if not base.endswith(".cart.npz"):
+            return None
+        name = base[: -len(".cart.npz")]
+        if not CART_NAME_RE.match(name):
+            return None
+        registered_path, manifest_path = cart_paths(name)
+        if _norm(registered_path) != _norm(cart_path):
+            return None                      # a same-named cart somewhere else
+        history = drafts_for(name)
+        if not history:
+            return None                      # not made by create_cartridge
+        last = history[-1]["payload"]
+        draft_hash = _draft_hash(cart_path)
+        file_sha = _file_sha256(cart_path)
+        if file_sha == last.get("file_sha256"):
+            return None                      # bytes unchanged: nothing happened
+        try:
+            with open(manifest_path, encoding="utf-8") as fh:
+                manifest = json.load(fh)
+        except (OSError, ValueError):
+            manifest = {}
+        draft_no = int(last["draft_no"]) + 1
+        payload = {
+            "principal": last.get("principal"), "session_id": "",
+            "identity_source": identity_source, "draft_no": draft_no,
+            "draft_hash": draft_hash, "prev_draft_hash": last.get("draft_hash"),
+            "file_sha256": file_sha, "passages": int(manifest.get("count", 0) or 0),
+            "sources": [], "via": via,
+        }
+        now = time.time()
+        journal.append(registry_path(), writer or "unknown", surface, "draft",
+                       {"cart": name}, payload, event_ts=now)
+        journal.append_to_cart(cart_path, writer or "unknown", surface, "draft",
+                               {"cart": name}, payload, event_ts=now)
+        manifest.update({"draft_no": draft_no, "draft_hash": draft_hash})
+        if last.get("principal") and not manifest.get("owner_id"):
+            manifest["owner_id"] = last["principal"]
+        _write_json_atomic(manifest_path, manifest)
+        return {"cartridge": name, "draft_no": draft_no, "draft_hash": draft_hash,
+                "file_sha256": file_sha, "via": via}
+    except Exception as e:                                          # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
 def cartridge_drafts(name: str) -> dict:
     """Read-only: the draft history from the registry. Needs no switch to be on."""
     name = check_name(name)
@@ -591,6 +662,10 @@ def cartridge_drafts(name: str) -> dict:
         "drafts": [{"draft_no": e["payload"]["draft_no"],
                     "draft_hash": e["payload"]["draft_hash"],
                     "file_sha256": e["payload"].get("file_sha256"),
+                    # Which door made this draft. Drafts made by this module carry no
+                    # `via`; the op tells them apart.
+                    "via": e["payload"].get("via") or (
+                        "create_cartridge" if e.get("op") == "create" else "add_to_cartridge"),
                     "prev_draft_hash": e["payload"].get("prev_draft_hash"),
                     "writer": e.get("writer"),
                     "identity_source": e["payload"].get("identity_source"),

@@ -356,7 +356,7 @@ def imprint(cart_id: str, text: str, agent_id: str,
 
         # Delegate the actual imprint to multi_cart
         # (multi_cart.imprint_with_meta is the parallel addition for this work)
-        result = mc.imprint_with_meta(cart_id, text, meta)
+        result = mc.imprint_with_meta(cart_id, text, meta, writer=agent_id)
 
         # Append to the write log (ring buffer)
         log_entry = {

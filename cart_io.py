@@ -749,6 +749,101 @@ def unused_bypass_names(available_names, allow_names=None) -> list[str]:
     return sorted({n for n in allow_names if n not in have})
 
 
+# ---------------------------------------------------------------------------
+# Manifest fields that describe WHO and WHAT HISTORY, not the bytes
+# ---------------------------------------------------------------------------
+#
+# ⛔⛔ THE BUG THIS CLOSES, found by a third-party test 2026-12-13. Two paths rewrite
+#   an existing cart's manifest FROM SCRATCH -- membot_server.save_manifest (every
+#   save_cartridge) and multi_cart's Membox imprint -- and each wrote only the fields
+#   it computes. Everything else was silently dropped:
+#     - a cart made by create_cartridge lost its OWNER, WRITER and DRAFT fields the
+#       first time a Membox agent wrote to it;
+#     - and, older and unnoticed: save_cartridge never passed `briefing` or the owner
+#       fields, so SAVING ANY CART THAT HAD A BRIEFING ERASED IT. /api/copy worked
+#       around that by re-passing every field by hand, which is the fragile version
+#       of this fix.
+# ⇒ One helper, called by every rewriter: fields a writer does not set are carried
+#   forward from the manifest already on disk. A value the writer DOES set wins.
+# ⚠ The computed fields (version, count, fingerprint_algo, fingerprint, timestamp,
+#   has_*) are deliberately NOT here: carrying those forward would let a stale
+#   fingerprint describe new bytes.
+PRESERVED_MANIFEST_FIELDS = (
+    "briefing", "cart_type", "max_patterns",
+    "owner_id", "owner_perms", "group_perms", "world_perms", "group_id",
+    "writer", "identity_source", "created_via", "created_at",
+    "draft_no", "draft_hash",
+)
+
+
+def decode_per_pattern_meta(raw) -> list | None:
+    """Decode a cart's `per_pattern_meta` member, in any of the encodings in the wild.
+
+    1-d array of dicts (cart builder) · 0-d wrapping a list · 0-d wrapping a JSON
+    STRING (Membox, the browser writer) · 0-d wrapping None · elements that are JSON
+    strings. Returns a list of dicts (non-dict elements become {}), or None when there
+    is no usable list.
+
+    ⛔⛔ WHY THIS EXISTS, found 2026-12-13. Membox's write path understood only the
+      JSON-string form. Given the builder's 1-d form it failed to parse, logged a
+      warning, and REPLACED every passage's provenance (source file, chunk) with {}.
+      Every builder-made cart a Membox agent wrote to lost its per-passage sources.
+    ⚠ The loader (`load_npz_cartridge`, the "[META]" block) decodes the same encodings
+      with the same rules and was deliberately NOT refactored onto this on the day it
+      was written: it carries an early return that a refactor could change, on the
+      mount path. ⇒ Two copies of one rule until that follow-up; keep them in step.
+    """
+    if raw is None:
+        return None
+    if hasattr(raw, "ndim") and raw.ndim == 0:
+        raw = raw.item()
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return None
+    if raw is None or isinstance(raw, dict):
+        return None
+    try:
+        items = list(raw)
+    except TypeError:
+        return None
+    out = []
+    for entry in items:
+        if isinstance(entry, dict):
+            out.append(entry)
+        elif isinstance(entry, (str, bytes)):
+            try:
+                obj = json.loads(entry)
+                out.append(obj if isinstance(obj, dict) else {})
+            except ValueError:
+                out.append({})
+        else:
+            out.append({})
+    return out
+
+
+def carry_forward_manifest(manifest_path: str, manifest: dict) -> dict:
+    """Fill `manifest` with PRESERVED_MANIFEST_FIELDS from the one on disk, where unset.
+
+    Never raises: an unreadable old manifest means there is nothing to carry, which is
+    the same outcome as a new cart. Returns the (mutated) manifest for chaining.
+    """
+    try:
+        with open(manifest_path, encoding="utf-8") as fh:
+            old = json.load(fh)
+    except (OSError, ValueError):
+        return manifest
+    if not isinstance(old, dict):
+        return manifest
+    for key in PRESERVED_MANIFEST_FIELDS:
+        if key in old and key not in manifest:
+            manifest[key] = old[key]
+    return manifest
+
+
 def is_trusted_directory(path: str) -> bool:
     """True only if `path` lies strictly inside a trusted cartridge directory.
 

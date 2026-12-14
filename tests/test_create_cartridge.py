@@ -393,6 +393,83 @@ try:
     check("C13b only the live cart is at the top level, where find_cartridges looks",
           top_level_carts == ["keep.cart.npz"], top_level_carts)
 
+    # ---------------------------------------------------------------- C14
+    # ⭐⭐ THE THIRD-PARTY FINDING, REPRODUCED. On 2026-12-13 an outside agent created
+    #   carts with create_cartridge and then wrote to them through Membox. The Membox
+    #   write rebuilt each manifest from scratch (owner, writer and draft fields gone)
+    #   and rewrote the file, so the next add_to_cartridge was refused as "modified
+    #   outside this tool". ⇒ This arm runs the REAL Membox write path
+    #   (multi_cart.imprint_with_meta), only with the embedding model replaced.
+    print("C14 -- another Membot door writes a created cart: owner kept, draft recorded")
+    fresh_world()
+    reset(**ON)
+    import embed as _embed
+    import multi_cart as _mc
+    _real_embed_text = _embed.embed_text
+    _embed.embed_text = lambda text, prefix="search_query": fake_embed(text)
+    try:
+        st, r1 = run(cc.create_cartridge, "mbx", texts=["first note"],
+                     briefing="what this cart is for", writable=True)
+        path_mbx, man_mbx = cc.cart_paths("mbx")
+        _mc.mount(path_mbx, "mbx")
+        try:
+            _mc.imprint_with_meta("mbx", "an agent's finding", {"agent_id": "agent-x"},
+                                  writer="agent-x")
+        finally:
+            _mc.unmount("mbx")
+    finally:
+        _embed.embed_text = _real_embed_text
+    man = json.load(open(man_mbx, encoding="utf-8"))
+    check("C14a the Membox write kept the OWNER and how the cart was made",
+          man.get("owner_id") == "Test Principal" and man.get("created_via") == "create_cartridge",
+          {k: man.get(k) for k in ("owner_id", "created_via")})
+    check("C14b and kept the briefing (save paths used to erase it)",
+          man.get("briefing") == "what this cart is for", man.get("briefing"))
+    hist = cc.cartridge_drafts("mbx")["drafts"]
+    check("C14c the Membox write is recorded as draft 2, by its writer, through its door",
+          len(hist) == 2 and hist[1]["draft_no"] == 2 and hist[1]["via"] == "membox_imprint"
+          and hist[1]["writer"] == "agent-x"
+          and hist[1]["prev_draft_hash"] == hist[0]["draft_hash"],
+          [(d["draft_no"], d["via"], d["writer"]) for d in hist])
+    check("C14d the manifest's draft_hash is the file's current fingerprint",
+          man.get("draft_no") == 2
+          and man.get("draft_hash") == "sha256-members-v3:" + cart_io.fingerprint_cart_file(path_mbx))
+    st, r = run(cc.add_to_cartridge, "mbx", texts=["added after the agent wrote"], writable=True)
+    check("C14e add_to_cartridge is NOT refused after a legitimate Membot write (draft 3)",
+          st == "ok" and r["draft_no"] == 3, st if st != "ok" else r["draft_no"])
+    v = journal.verify(cc.registry_path())
+    check("C14f the registry still verifies after a write from another door",
+          v.get("ok") is True, v.get("first_break"))
+    check("C14g a cart NOT made by create_cartridge is ignored, not adopted",
+          cc.record_external_write(os.path.join(CARTS, "stranger.cart.npz"), "w", "x") is None)
+    with np.load(path_mbx, allow_pickle=True) as z:
+        sh_after = [json.loads(s) for s in z["source_hashes"]] if "source_hashes" in z.files else []
+        ppm_after = cart_io.decode_per_pattern_meta(z["per_pattern_meta"]) or []
+        n_after = len(z["passages"])
+    check("C14h source_hashes SURVIVED the Membox write (it used to be dropped)",
+          [s["origin"] for s in sh_after] == ["inline:0", "inline:0"],
+          [s["origin"] for s in sh_after])
+    check("C14i per-passage provenance SURVIVED too: the first passage still names its source",
+          len(ppm_after) == n_after and ppm_after[0].get("source") == "inline:0",
+          (len(ppm_after), n_after, ppm_after[:1]))
+
+    # ---------------------------------------------------------------- C15
+    print("C15 -- one decoder for every per_pattern_meta encoding in the wild")
+    recs = [{"source": "a"}, {"source": "b"}]
+    enc = {
+        "1-d of dicts (builder)": np.array(recs, dtype=object),
+        "0-d JSON string (Membox)": np.array(json.dumps(recs), dtype=object),
+        "0-d wrapping a list": np.array(None, dtype=object),
+        "elements as JSON strings": np.array([json.dumps(r) for r in recs], dtype=object),
+    }
+    enc["0-d wrapping a list"] = np.empty((), dtype=object)
+    enc["0-d wrapping a list"][()] = recs
+    for label, arr in enc.items():
+        check("C15 %s decodes to the same records" % label,
+              cart_io.decode_per_pattern_meta(arr) == recs, cart_io.decode_per_pattern_meta(arr))
+    check("C15 0-d wrapping None is 'no list', not an empty one",
+          cart_io.decode_per_pattern_meta(np.array(None, dtype=object)) is None)
+
 finally:
     for k, v in _saved_env.items():
         if v is None:

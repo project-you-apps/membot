@@ -324,6 +324,12 @@ names what it is:
 ⚠ They differ on purpose. The fingerprint hashes the cart's contents in a fixed order, so running
 `sha256` over the file gives the `file_sha256`, not the `draft_hash`.
 
+**Every Membot write is a draft, whatever door it comes through.** If an agent writes to a
+created cart with a Membox imprint, a `save_cartridge` or a copy, that write is recorded as the
+next draft, naming its writer and the door it used, and the owner and briefing are kept.
+⛔ A change made to the file from *outside* Membot is not: `add_to_cartridge` then refuses the
+cart as modified outside the tool, so a person can look before anything builds on it.
+
 **Sources are hashed too.** Each source's own sha256 (of the raw
 bytes, and of the text that was ingested) is stored **inside** the cart. Only the latest file is
 kept unless `MEMBOT_KEEP_ALL_DRAFTS=1`; every draft's hash is kept regardless.

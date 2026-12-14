@@ -275,6 +275,12 @@ def save_manifest(cart_path: str, embeddings: np.ndarray, n_texts: int,
     if cart_type is not None:
         manifest["cart_type"] = cart_type
 
+    # ⛔ Carry forward who-owns-it and its history from the manifest being replaced.
+    #   Without this, every save_cartridge erased a cart's briefing and owner fields.
+    #   See cart_io.PRESERVED_MANIFEST_FIELDS.
+    from cart_io import carry_forward_manifest
+    carry_forward_manifest(manifest_path, manifest)
+
     with open(manifest_path, "w") as f:
         json.dump(manifest, f, indent=2)
     extra = []
@@ -9832,6 +9838,19 @@ def save_cartridge(name: str = "", session_id: str = "") -> str:
                 log.error("cart saved but generation bump FAILED for %s: %s",
                           save_path, gen_err)
 
+        # ⭐ No bypass: if create_cartridge made this cart, this save is its next draft.
+        #   ⓘ Returns None for every other cart, so ordinary saves are unaffected.
+        draft_msg = ""
+        _rec = cart_create.record_external_write(
+            save_path, session_id, "save_cartridge",
+            identity_source=_cc_identity(session_id))
+        if _rec and _rec.get("error"):
+            draft_msg = (f" INCOMPLETE: saved, but its draft was not recorded "
+                         f"({_rec['error']}); add_to_cartridge will refuse this cart until a "
+                         f"person checks it.")
+        elif _rec:
+            draft_msg = f" Draft {_rec['draft_no']}: {_rec['draft_hash']}."
+
         # Also save brain weights if GPU is active
         brain_msg = ""
         if _gpu_state["available"] and _gpu_state["lattice"] is not None:
@@ -9844,7 +9863,7 @@ def save_cartridge(name: str = "", session_id: str = "") -> str:
 
         return (
             f"Saved '{save_name}': {len(state['texts'])} memories, {size_mb:.1f} MB, "
-            f"fingerprint={manifest['fingerprint']}{brain_msg}"
+            f"fingerprint={manifest['fingerprint']}{brain_msg}{draft_msg}"
         )
 
     except Exception as e:
@@ -12743,6 +12762,13 @@ async def rest_copy(request: Request) -> JSONResponse:
             cart_type=dst_manifest.get("cart_type"),
             texts=dst_texts,
         )
+        # ⭐ No bypass: a copy INTO a cart made by create_cartridge is its next draft.
+        _copy_seat = _rest_seat(request, "")
+        _copy_rec = cart_create.record_external_write(
+            dst_path, _copy_seat, "copy", surface="WEB",
+            identity_source=_cc_identity(_copy_seat))
+        if _copy_rec and _copy_rec.get("error"):
+            log.error(f"/api/copy: draft NOT recorded for {dst_path}: {_copy_rec['error']}")
 
         log.info(f"Copy (legacy fs): {src_cart_name}#{src_idx} -> {dst_path}")
         return JSONResponse({
