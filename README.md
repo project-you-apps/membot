@@ -56,7 +56,7 @@ construction, which matters when the data is not allowed to leave a building.
 
 - Python 3.10+
 - An MCP-compatible client — [Claude Code](https://claude.com/claude-code), Claude Desktop,
-  [OpenClaw](https://github.com/anthropics/openclaw), or your own harness
+  [OpenClaw](https://github.com/openclaw/openclaw), or your own harness
 
 ### Install
 
@@ -65,6 +65,9 @@ git clone https://github.com/project-you-apps/membot.git
 cd membot
 pip install -r requirements.txt
 ```
+
+**Or run it in Docker**, beside your own application, with the model inside the image and no
+network needed at run time: see [DOCKER.md](DOCKER.md).
 
 ### Run
 
@@ -418,6 +421,34 @@ Further hardening is underway; this section will say more as it lands.
 
 ## Recent fixes worth pulling
 
+The short, dated list of every change is in [CHANGELOG.md](CHANGELOG.md). These are the ones
+with a story worth knowing before you decide whether to upgrade.
+
+**2026-12-14 — ⛔ if you run an HTTP server with `MEMBOT_API_KEY` set, pull this one.** The key
+was checked only on MCP tool calls. Every route under `/api` and `/v1` answered without it, so a
+server that looked protected was open to anyone who could reach the port.
+
+⚠ It also made a safety check misleading. A server that is writable and reachable from the
+network refuses to start without a key, and setting a key satisfied that check while leaving the
+routes clients actually call unguarded.
+
+⇒ The key is now checked in front of every HTTP route, as `Authorization: Bearer <key>` or
+`X-API-Key: <key>`, and a missing or wrong key gets a 401 that says which. Only `/v1/health`, the
+viewer page, one published script and CORS preflights stay open. ⚠ **If your client calls `/api`
+or `/v1` and you have a key set, it must now send the key.** See
+[Security posture](#security-posture).
+
+**2026-12-14 — the first search after a restart no longer stalls the server.** The embedding
+model loaded on the first search, which took several seconds (about 5 on a desktop CPU, plus a
+download on a new machine). Over HTTP, searches run on the server's main loop, so every other
+request waited too: status checks, mounts, other searches. To a client it looked like a hung
+server. ⇒ The model now loads at startup.
+
+**2026-12-13 — `save_cartridge` erased a cart's briefing and owner fields.** Saving rewrote the
+cart's manifest from scratch, so anything recorded about the cart rather than in it (its
+briefing, owner, writer and draft history) was dropped on every save. ⇒ A save now carries those
+fields forward. The same fix stopped Membox writes from dropping per-source records.
+
 **2026-12-06 — ⛔ if you run this over stdio on Windows, pull this one.** A stdio server could
 die **before answering `initialize`**, and the client would show no error at all — just a tool
 list with no Membot tools in it. ⚠ That is the worst shape a failure can take: nothing to search
@@ -620,6 +651,9 @@ one that matters: a fix which simply stopped all saves would pass the first two.
 | Federation across machines | ✅ shipped |
 | Hot Stack — per seat and firm-wide | ✅ shipped |
 | Agent-facing cart creation, with hashed drafts and a local registry | ✅ shipped, off by default |
+| Hybrid retrieval: BM25 reported beside dense search, and `rank_by` | ✅ shipped |
+| Docker image: offline, model inside, everything written under `/data` | ✅ shipped |
+| The API key on every HTTP route, not only MCP tool calls | ✅ shipped |
 | **Promotion — session work into a durable personal store** | ⬜ designed |
 | **Auto-mounted personal cart on sign-in** | ⬜ designed |
 | **Verified identity binding (signatures)** | ⬜ designed |

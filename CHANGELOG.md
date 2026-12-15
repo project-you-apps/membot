@@ -1,0 +1,54 @@
+# Changelog
+
+What changed, newest first, for anyone deciding whether to upgrade. One line per change; the
+README's "Recent fixes worth pulling" tells the longer story behind the important ones.
+
+⛔ marks a fix for something that could lose data or leave a server more open than it looked.
+
+## 2026-12-14
+- ⛔ The API key now guards every HTTP route (`/api`, `/v1`, `/depot`), not only MCP tool calls.
+  Send it as `Authorization: Bearer` or `X-API-Key`. **A client calling `/api` or `/v1` on a
+  server with a key set must now send it.**
+- Docker image: runs offline with the model inside it, writes only under `/data`. See DOCKER.md.
+- The embedding model loads at startup, so the first search no longer stalls the server.
+  `MEMBOT_WARM_EMBEDDER=0` turns this off; `=required` refuses to start without the model.
+
+## 2026-12-13
+- Agents can create carts and add documents to them, with numbered drafts and a hash for each.
+  Off unless the server enables it. See "Creating carts from an agent".
+- ⛔ `save_cartridge` no longer erases a cart's briefing, owner and history fields, and Membox
+  writes no longer drop per-source records.
+
+## 2026-12-12
+- Hybrid retrieval: every result reports a BM25 score beside the dense one, with what is needed
+  to recompute it. `rank_by` on `/api/search` and `/v1/search` chooses the ordering.
+
+## 2026-12-08
+- The server refuses to start when a near-miss of `MEMBOT_CARTRIDGE_DIRS` is set, instead of
+  silently ignoring it.
+
+## 2026-12-07
+- ⛔ `MEMBOT_CARTRIDGE_DIRS` now confines writes as well as reads; four routes could write
+  outside the confined folder.
+- `MEMBOT_DATA_DIR` puts everything the server writes under one folder, so its code can be
+  read-only.
+
+## 2026-12-06
+- ⛔ stdio on Windows: a startup banner could kill the MCP handshake, so the client saw no tools
+  and no error.
+- ⛔ `rescue_unsaved()`: a stale mount holding unsaved work can be copied out instead of lost.
+  `mount_cartridge` and `unmount` now do this automatically before replacing a dirty view.
+
+## 2026-12-05
+- Every search opens with a coverage line saying whether it actually searched, and how much.
+- `MEMBOT_CARTRIDGE_DIRS` confines an instance to one folder.
+- A view behind the file on disk reports `stale_mount`, not `empty_cart`.
+
+## 2026-12-03
+- An auto-created cart gets a manifest, and `/api/mount` no longer reports a refusal as success.
+
+## 2026-12-02
+- ⛔ `/api/save` reported every outcome as success, refusals included; it now reports what it did.
+
+## 2026-12-01
+- ⛔ `/api/save` could overwrite a cart the caller had not mounted.
