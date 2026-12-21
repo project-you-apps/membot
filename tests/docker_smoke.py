@@ -205,6 +205,13 @@ try:
         ls = docker("exec", a, "ls", "-a", "/opt/membot").stdout
         check("F3 no key was generated inside the container", ".membot" not in ls.split(), ls)
 
+    # ⚠ ONE MODEL IN MEMORY AT A TIME. Container A holds the embedding model (~2 GB) for as
+    #   long as it runs, and Docker Desktop's VM on a laptop-sized config has ~4 GB. With A
+    #   still up, C, E and G each loaded a second copy and died with exit 139 (a crash, not a
+    #   refusal) mid-load -- measured 2026-12-20 with the VM at 4.1 GB. A has finished its
+    #   checks here, so stop it before the next container starts.
+    docker("rm", "-f", a)
+
     # ---- C: no key -> refuses to start
     c = names[1]
     docker("run", "-d", "--name", c, "--network", "none",
@@ -232,6 +239,7 @@ try:
     st = wait_healthy(e)
     elog = docker("logs", e).stdout + docker("logs", e).stderr
     check("E1 healthy with a read-only root filesystem", st == "healthy", (st, elog[-400:]))
+    docker("rm", "-f", e)          # one model in memory at a time (see above)
 
     # ---- G: sealing with the key mounted read-only, as the compose example does it.
     #   The key is made on the HOST with the repo's own seal.py, exactly as DOCKER.md says.
