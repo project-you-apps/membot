@@ -13,6 +13,11 @@ fastmcp>=2.0.0
 
 mcp[cli]>=1.0.0
 numpy>=1.24.0
+
+# Sealing (seal.py) signs with Ed25519. It arrives today only TRANSITIVELY (fastmcp ->
+# authlib -> cryptography), which is the exact shape of the three undeclared-import bugs
+# above: fine until a dependency changes its own dependencies. Declared 2026-12-20.
+cryptography>=42.0.0
 sentence-transformers>=2.2.0
 einops>=0.7.0
 

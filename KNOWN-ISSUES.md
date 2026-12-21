@@ -82,6 +82,32 @@ caller stated it and marked as unchecked.
 
 ---
 
+## Sealed carts
+
+**Whoever controls the disk can make a sealed cart look as if it was never sealed.** To do it they
+must delete the seal file, remove the seal's entry and everything after it from the cart's
+journal, and rewrite the journal's high-water mark. Each of those alone is caught; all three
+together leave an ordinary unsealed cart.
+
+⇒ If you rely on seals, set `MEMBOT_REQUIRE_SEAL=sealed` on the server that reads the carts, so
+an unsealed cart is refused, and keep sealed carts where they cannot be deleted or replaced, such
+as a bucket with a retention lock. The seal says what was promised; storage that cannot be
+rewritten is what keeps the promise checkable.
+
+**The principal named in a seal is the server's configured `MEMBOT_PRINCIPAL`.** The seal proves
+which KEY signed it, and the server operator chose both the key and the name. It does not prove
+that a particular person pressed the button. Over HTTP, the caller who asked is recorded as
+`requested_by` with `claimed` identity.
+
+**Hosted carts (Mempacks) cannot be sealed.** Sealing applies to cart files on disk.
+
+**A removed note is caught; an edited note is not.** On a cart sealed `notes_only`, `verify` reports how
+many notes were added since sealing and of what kind, and it fails if a note the journal recorded
+is missing from the notes file. But the journal records that each note exists, not what it says,
+so a note's text changed in place is not detected.
+
+---
+
 ## Membox
 
 **`memory_search` reports `empty_cart` for a cart that is not empty**, when its contents were

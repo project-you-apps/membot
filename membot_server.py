@@ -999,6 +999,9 @@ import redact
 import journal
 import note_store
 import subscriptions
+# ⛔ Same rule: no try/except. A server missing seal.py would mount sealed carts without
+#   checking them, which is the one failure a seal exists to prevent.
+import seal
 
 # Which program this is and which build of it. Unguarded for the same reason as the
 # three above: it is stdlib-only, and a guarded import would mean a deployment missing
@@ -1221,6 +1224,13 @@ def _write_blocked(state: dict) -> str | None:
                 f"regardless of server --writable. Remount without read_only=True to write.")
     if _server_config.get("read_only"):
         return "Server is in read-only mode."
+    # 3. **Sealed** (2026-12-20, seal.py). A sealed cart's evidence never changes, whoever
+    #    asks and however the server was started. ⭐ The file-level writers check again
+    #    (`seal.refuse_if_sealed`), so a door that skips this helper still cannot write.
+    try:
+        seal.refuse_if_sealed(state.get("cartridge_path"), "writing to it")
+    except seal.SealRefusal as r:
+        return r.message
     return None
 
 
@@ -2447,6 +2457,10 @@ def save_as_npz(path: str, embeddings: np.ndarray, texts: list[str],
       `tests/test_save_roundtrip_is_lossless.py` asserts on a cart carrying all
       four, with a control proving the test can fail.
     """
+    # ⛔ A SEALED CART IS NEVER OVERWRITTEN, by any caller (seal.py). Raises SealRefusal.
+    #   This is the backstop under `_write_blocked`: it checks the DESTINATION, which
+    #   catches "save as <the name of a sealed cart>" from a session that mounted another.
+    seal.refuse_if_sealed(path, "saving over it")
     # ⛔ `None` EMBEDDINGS USED TO BE WRITTEN AS A 0-d OBJECT ARRAY. `np.savez` stores
     #   None as a pickled scalar, so the saved cart came back with `embeddings.ndim == 0`
     #   and every later mount died on "len() of unsized object" -- the exact signature
@@ -4524,6 +4538,130 @@ async def v1_cartridge_drafts(request: Request) -> JSONResponse:
     name = request.path_params.get("name", "")
     _text, env, code = cart_create.reply("cartridge_drafts", cart_create.cartridge_drafts, name)
     return JSONResponse(env, status_code=code, headers=_cors_headers(request))
+
+
+# ============================================================
+# SEALED CARTRIDGES — /v1/cartridges/{name}/seal and /verify (2026-12-20)
+# ============================================================
+#
+# ⭐ Every rule lives in seal.py, whose docstring records what was decided and why.
+# ⛔ WHO MAY SEAL. A principal, never an agent. So there is NO MCP tool that seals: an MCP
+#   caller is an agent. A person seals with `python seal.py seal`; an application acting
+#   for the principal seals over HTTP, and only on a server that REQUIRES an API key --
+#   without one, any process that can reach the port could vouch in the principal's name.
+
+def _seal_cart_path(name: str):
+    """(path, None) or (None, (envelope, status)). Resolves a NAME, never a path."""
+    try:
+        name = cart_create.check_name(name)
+    except cart_create.Refusal as r:
+        return None, ({"status": "refused", "reason": r.reason, "error": r.message}, 400)
+    matches = [c for c in find_cartridges() if c.get("name") == name]
+    if not matches or not str(matches[0].get("path", "")).endswith(".npz"):
+        return None, ({"status": "refused", "reason": "not_found",
+                       "error": f"No .npz cartridge named {name!r} on this server."}, 404)
+    return matches[0]["path"], None
+
+
+def _seal_envelope(rep: dict) -> dict:
+    """Never hand a filesystem path to an HTTP caller."""
+    rep = dict(rep)
+    for k in ("seal_path", "path"):
+        rep.pop(k, None)
+    return rep
+
+
+@mcp.custom_route("/v1/cartridges/{name}/seal", methods=["POST", "OPTIONS"])
+async def v1_seal_cartridge(request: Request) -> JSONResponse:
+    """Seal a cartridge. ONE-WAY. Body: {"after_seal": "notes_only"|"nothing", "confirm": "<name>"}.
+
+    The documents never change after sealing. `after_seal` says whether notes (kept outside the
+    cart) may still be added: "nothing", the default, fully read-only; or "notes_only".
+    """
+    if request.method == "OPTIONS":
+        return JSONResponse({}, headers=_cors_headers(request, write=True))
+    refusal = _refuse_browser_write(request)
+    if refusal is not None:
+        return refusal
+    hdr = _cors_headers(request, write=True)
+    name = request.path_params.get("name", "")
+    try:
+        data = await request.json()
+    except Exception:                                       # noqa: BLE001
+        data = None
+    if not isinstance(data, dict):
+        return JSONResponse({"status": "error", "error": "body must be a JSON object"},
+                            status_code=400, headers=hdr)
+    _log_rest(request, "V1-CARTRIDGES-SEAL", f"name={name}")
+    if not _cc_writable():
+        return JSONResponse({"status": "refused", "reason": "read_only",
+                             "error": "This server is read-only. Sealing needs --writable."},
+                            status_code=403, headers=hdr)
+    if not os.environ.get("MEMBOT_API_KEY", "").strip():
+        return JSONResponse({"status": "refused", "reason": "seal_needs_api_key",
+                             "error": "Sealing over HTTP is refused on a server with no API key: "
+                                      "a seal vouches in the principal's name, and without a key "
+                                      "any process that can reach this port could do that. Set "
+                                      "MEMBOT_API_KEY, or seal at the console with "
+                                      "`python seal.py seal`."},
+                            status_code=403, headers=hdr)
+    path, err = _seal_cart_path(name)
+    if err:
+        return JSONResponse(err[0], status_code=err[1], headers=hdr)
+    after = str(data.get("after_seal") or seal.AFTER_NOTHING)
+    if data.get("confirm") != name:
+        # ⭐ Real friction, because there is no undo: the name is typed twice.
+        return JSONResponse({"status": "refused", "reason": "confirm_required",
+                             "error": f"Sealing {name!r} is one-way: its evidence can never "
+                                      f"change again, and "
+                                      f"{'notes can still be added' if after == seal.AFTER_NOTES_ONLY else 'not even a note can be added'}"
+                                      f". Send the same request with \"confirm\": {name!r}.",
+                             "cartridge_id": name, "after_seal": after},
+                            status_code=400, headers=hdr)
+    seat = _rest_seat(request, data.get("session_id", ""))
+    try:
+        drafts = cart_create.drafts_for(name)
+    except Exception:                                       # noqa: BLE001
+        drafts = []
+    try:
+        out = seal.seal_cartridge(path, principal=os.environ.get("MEMBOT_PRINCIPAL", ""),
+                                  requested_by=seat, identity_source=_cc_identity(seat),
+                                  surface="WEB", after_seal=after, drafts=drafts)
+    except seal.SealRefusal as r:
+        code = 409 if r.reason in ("already_sealed", "manifest_mismatch",
+                                   "journal_broken") else \
+            500 if r.reason in ("journal_failed", "key_unreadable", "key_missing",
+                                "key_wrong_type") else 400
+        return JSONResponse({"status": "refused", "reason": r.reason, "error": r.message,
+                             **r.fields}, status_code=code, headers=hdr)
+    draft = out.get("draft") or {}
+    env = {"status": "ok", "cartridge_id": name, "state": "sealed",
+           "sealed_draft_no": draft.get("draft_no"),
+           "sealed_hash": out["sealed_hash"], "file_sha256": out["file_sha256"],
+           "sealed_at": out["sealed_at"], "sealed_by": out["sealed_by"],
+           "requested_by": out["requested_by"],
+           "prior_draft_hashes": draft.get("prior_draft_hashes") or [],
+           "after_seal": out["after_seal"], "key_id": out["key_id"],
+           "journal_seq_at_seal": out["journal"]["seq"]}
+    return JSONResponse(env, status_code=200, headers=hdr)
+
+
+@mcp.custom_route("/v1/cartridges/{name}/verify", methods=["GET", "OPTIONS"])
+async def v1_verify_cartridge(request: Request) -> JSONResponse:
+    """Read-only: is this cart sealed, and does its seal hold? Works on a read-only server."""
+    if request.method == "OPTIONS":
+        return JSONResponse({}, headers=_cors_headers(request))
+    name = request.path_params.get("name", "")
+    path, err = _seal_cart_path(name)
+    if err:
+        return JSONResponse(err[0], status_code=err[1], headers=_cors_headers(request))
+    import asyncio
+    # A thread: verify reads the whole file twice (fingerprint + plain sha256), and a large
+    # cart must not stall every other request while it does.
+    rep = await asyncio.to_thread(seal.verify_cartridge, path)
+    env = {"status": "ok", "cartridge_id": name, **_seal_envelope(rep)}
+    env.pop("cartridge", None)
+    return JSONResponse(env, status_code=200, headers=_cors_headers(request))
 
 
 # ============================================================
@@ -7178,6 +7316,17 @@ def mount_cartridge(name: str, session_id: str = "", owner_id: str = "",
                 _shared_cart_data.pop(cart["path"], None)
                 _shared_refs.pop(cart["path"], None)
                 return f"SECURITY: Cartridge '{cart['name']}' failed integrity check: {verify_msg}. Refusing to mount."
+            # ⭐ GATE 2, the seal (seal.py). Runs on the LOADER's digest, so the bytes
+            #   attested are the bytes about to be served. ⛔ No bypass: the per-cart
+            #   override for a stale manifest does not excuse a broken seal.
+            seal_ok, seal_msg, _ = seal.mount_gate(cart["path"], data.get(LOADED_FP_KEY))
+            if not seal_ok:
+                log.error(f"SEAL CHECK FAILED for {cart['name']}: {seal_msg}")
+                _shared_cart_data.pop(cart["path"], None)
+                _shared_refs.pop(cart["path"], None)
+                return f"SECURITY: Cartridge '{cart['name']}' {seal_msg} Refusing to mount."
+            if seal_msg:
+                verify_msg = f"{verify_msg}; {seal_msg}"
 
         # ⛔⛔ THE LAST MOMENT THE OLD VIEW STILL EXISTS. Everything below
         #   overwrites it, and until 2026-12-06 nothing checked whether it held
@@ -7970,6 +8119,30 @@ def cartridge_drafts(name: str) -> str:
     who wrote it, and its sources' hashes. Read-only; works on a read-only server."""
     text, _env, _code = cart_create.reply("cartridge_drafts", cart_create.cartridge_drafts, name)
     return text
+
+
+@mcp.tool()
+def verify_cartridge(name: str) -> str:
+    """Is this cart sealed, and does its seal still hold? Read-only.
+
+    Reports whether the evidence is unchanged since sealing, how many notes were added since
+    (allowed when it was sealed "notes_only"), who sealed it and when, and whether the signing
+    key is one this server trusts. ⛔ There is no tool to SEAL: sealing is done by the
+    accountable person, not by an agent.
+    """
+    path, err = _seal_cart_path(name)
+    if err:
+        env = err[0]
+        return (cart_create._meta_line("verify_cartridge", env["status"],
+                                       reason=env.get("reason")) + "\n" + env["error"])
+    rep = seal.verify_cartridge(path)
+    meta = cart_create._meta_line(
+        "verify_cartridge", "ok", cartridge=name, sealed=rep["sealed"],
+        seal_intact=rep["seal_intact"], verdict=rep["verdict"],
+        problems=rep.get("problems") or [],
+        appended_since_seal=(rep.get("annotations") or {}).get("appended_since_seal"),
+        key_trust=(rep.get("signature") or {}).get("trust"))
+    return meta + "\n" + rep.get("message", "")
 
 
 @mcp.tool()
@@ -9515,6 +9688,14 @@ def memory_store(content: str, tags: str = "", session_id: str = "") -> str:
         return _write_blocked(state) + " memory_store is disabled."
     if _server_config.get("read_only") and not is_mempack:
         return "Server is in read-only mode. memory_store is disabled for non-Mempack carts."
+    # ⛔ Sealed (seal.py). Checked HERE and not only in `_write_blocked`, because this
+    #   function calls that helper on the per-mount branch alone -- found 2026-12-20 while
+    #   writing the wiring test, before any test ran. Refused BEFORE the embed, so nothing
+    #   lands in RAM that a later save would then be refused for.
+    try:
+        seal.refuse_if_sealed(state.get("cartridge_path"), "memory_store")
+    except seal.SealRefusal as r:
+        return f"Refused: {r.message}"
 
     n_current = len(state["texts"]) if state["texts"] else 0
     if n_current >= MAX_ENTRIES:
@@ -9764,6 +9945,12 @@ def save_cartridge(name: str = "", session_id: str = "") -> str:
     os.makedirs(save_dir, exist_ok=True)
 
     save_path = os.path.join(save_dir, f"{save_name}.cart.npz")
+
+    # ⛔ The DESTINATION may be a sealed cart even when the mounted one is not.
+    try:
+        seal.refuse_if_sealed(save_path, "save_cartridge")
+    except seal.SealRefusal as r:
+        return f"SAVE REFUSED — {r.message} Nothing was written."
 
     # REFUSE A STALE WRITE. Mounts are per-session RAM copies, so if someone else saved
     # this cart since we mounted it, writing our arrays would silently revert their work --
@@ -13771,6 +13958,19 @@ if __name__ == "__main__":
                 # clean boot in the log.
                 log.error(f"INTEGRITY CHECK FAILED for '{cart['name']}': {verify_msg} — "
                           f"mounting anyway, excused by {_bypass_why}.")
+            # ⭐ GATE 2, the seal. ⛔ Not excusable by --allow-unverified-cart: that flag
+            #   exists for a STALE manifest, and a broken seal is not staleness.
+            _seal_ok, _seal_msg, _ = seal.mount_gate(cart["path"], data.get(LOADED_FP_KEY))
+            if not _seal_ok:
+                _shared_release(state, sid)
+                _shared_cart_data.pop(cart["path"], None)
+                _shared_refs.pop(cart["path"], None)
+                log.error(f"SEAL CHECK FAILED for auto-mount '{cart['name']}': {_seal_msg}")
+                log.error("  Refusing to start. A sealed cart that does not verify is not "
+                          "loaded, and no flag excuses it. See seal.py verify.")
+                sys.exit(3)
+            if _seal_msg:
+                log.info(f"auto-mount '{cart['name']}': {_seal_msg}")
 
             state["embeddings"] = data["embeddings"]
             state["texts"] = data["texts"]

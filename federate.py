@@ -255,6 +255,9 @@ def _save_federated_cart(cart_path: str, texts: list[str], embeddings: np.ndarra
                          metadata_list: list[dict]) -> dict:
     """Save a federated cart with manifest. Uses cartridge_builder.save_cartridge
     if available, otherwise writes the npz directly."""
+    # ⛔ Consolidation never overwrites a sealed cart (seal.py).
+    import seal
+    seal.refuse_if_sealed(cart_path, "federated consolidation")
     output_dir = os.path.dirname(cart_path)
     cart_name = os.path.basename(cart_path).replace(".cart.npz", "")
     os.makedirs(output_dir, exist_ok=True)

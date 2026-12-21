@@ -155,6 +155,7 @@ it is safe to call as a check before any remount.
 | Start a new cart of your own | `create_cartridge` | asking a human to build one, if creation is on |
 | Add documents to a cart you created | `add_to_cartridge` | `memory_store` one passage at a time |
 | See a cart's drafts and their hashes | `cartridge_drafts` | — |
+| Check that a sealed cart is still what was sealed | `verify_cartridge` | trusting a seal you have not checked |
 | See what changed since last time | `what_changed` | re-searching and diffing yourself |
 | Keep your own working set | `seat_hot_stack` | a local scratch file |
 
@@ -317,6 +318,9 @@ attention. ⛔ Not a security property.
 | Note write rejected | the cart is not registered, or the seat lacks `annotate` | report which; do not downgrade to a `memory_store` |
 | Results look stale | a different cart is mounted than you think | `get_status` |
 | A tool is missing entirely | the server is older than this document | `get_status` reports the version |
+| A write is refused as **sealed** | the cart was sealed: its evidence never changes | do not look for another door. Write a note if it was sealed `notes_only`; otherwise tell the human. A correction is a new cart |
+| A note is refused as **nothing_after_seal** | whoever sealed the cart made it fully read-only | report it; this is a decision, not an error |
+| Mount refused with `SEAL_BROKEN` | a sealed cart no longer matches its seal | ⛔ stop and tell the human. Do not try to mount it another way |
 
 ⛔ **Do not paper over a refusal by finding another route to the same write.** A refused write is
 a decision. Routing around it produces a record that says something different from what the
@@ -344,5 +348,5 @@ data cannot leave a machine or a building.
 
 **Poor fit:** you need transactional writes with rollback · you need sub-millisecond lookups at
 scale · you want a managed service with an SLA · you need the store to be authoritative for
-something safety-critical today. ⇒ Verified identity binding and sealed carts are designed, not
-built, and we would rather you knew that now. They are upcoming features but not yet present.
+something safety-critical today. ⇒ Verified identity binding is designed, not built, and we
+would rather you knew that now.

@@ -66,6 +66,53 @@ including screenshots, are not accepted as files yet; send a description of one 
 | `MEMBOT_PRINCIPAL` | none | the person accountable for created carts. Creation needs it |
 | `MEMBOT_WARM_EMBEDDER` | `required` | leave as is: it is what makes a missing model a startup failure |
 | `HF_HUB_OFFLINE` | `1` | leave as is: the image never fetches anything |
+| `MEMBOT_SEAL_KEY_FILE` | `/run/secrets/membot_seal_key` | where the signing key for sealing is read from. See "Sealing" |
+| `MEMBOT_SEAL_TRUSTED_KEYS` | none | key ids, comma-separated, of other servers whose seals this one should call trusted |
+| `MEMBOT_REQUIRE_SEAL` | off | `sealed`: load only sealed carts. `trusted`: only carts sealed by a trusted key |
+
+## Sealing
+
+Sealing a cartridge is a promise that its evidence will not change, signed so a reader can tell
+who made the promise. **It is one-way.** After sealing, nothing can add to, edit or delete what
+the cartridge holds. By default nothing else may change either: the cartridge is fully
+read-only. Whoever seals it can choose `notes_only` instead, so notes, which are kept outside the
+cartridge, can still be added.
+A correction is a new cartridge with its own seal.
+
+**Why the key is a secret file.** The signature is only worth something if the key stays the
+same and stays private. A key made inside the container would be lost every time the container
+is recreated, so the image never makes one. Make it once, outside, and back it up:
+
+```bash
+python seal.py keygen --out ./secrets/membot_seal_key.pem   # prints the key id, which is safe to share
+```
+
+Then uncomment the `secrets:` lines in `docker-compose.example.yml`. The container reads the key
+at `/run/secrets/membot_seal_key`, read-only. On Google Cloud, Secret Manager can mount a secret as
+a file at the same path, so nothing else changes. Without the secret, a seal request is refused
+with `key_missing`, and verifying still works.
+
+**Sealing a cartridge.** Your application, holding the API key, acts for the principal:
+
+```bash
+curl -X POST http://membot:8000/v1/cartridges/<name>/seal \
+  -H "Authorization: Bearer $MEMBOT_API_KEY" -H "Content-Type: application/json" \
+  -d '{"confirm": "<name>"}'
+```
+
+`confirm` must repeat the cartridge's name, because there is no undo. `after_seal` says what may
+still change, and it is never the documents: `nothing` (the default, fully read-only) or
+`notes_only` (notes may still be added). The reply carries the sealed hash, the time, the principal and the draft history. Sealing over HTTP is refused on
+a server with no API key. No MCP tool seals: an agent can verify a seal, never make one.
+
+**Checking a seal.** `GET /v1/cartridges/<name>/verify` answers the two questions separately:
+whether the evidence is unchanged, and what has been added since sealing, by kind. It also says
+which key signed it and whether this server trusts that key. A sealed cartridge that fails the
+check is not loaded at all.
+
+⚠ **What a seal does not do.** Whoever controls the disk can still delete or replace files. A
+seal makes a change *detectable*; it does not make one impossible. Keep sealed cartridges where
+they cannot be deleted, for example a storage bucket with a retention lock.
 
 ## Checking it
 

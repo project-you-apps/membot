@@ -5,6 +5,14 @@ README's "Recent fixes worth pulling" tells the longer story behind the importan
 
 ⛔ marks a fix for something that could lose data or leave a server more open than it looked.
 
+## 2026-12-20
+- Sealed carts. A seal is an Ed25519 signature over a cart's fingerprint, its journal state and
+  the accountable principal. One-way: the documents never change, and the sealer chooses
+  `after_seal: nothing` (fully read-only, the default) or `notes_only`. A sealed cart that fails its check
+  is not loaded. `python seal.py`, `POST /v1/cartridges/{name}/seal`,
+  `GET /v1/cartridges/{name}/verify`, and the `verify_cartridge` tool. See "Sealing a cart".
+- `cryptography` is now a declared dependency. It was already installed, through fastmcp.
+
 ## 2026-12-14
 - ⛔ The API key now guards every HTTP route (`/api`, `/v1`, `/depot`), not only MCP tool calls.
   Send it as `Authorization: Bearer` or `X-API-Key`. **A client calling `/api` or `/v1` on a

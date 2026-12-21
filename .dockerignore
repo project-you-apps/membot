@@ -19,3 +19,9 @@ tests
 vision/test_carts
 droplet-snapshot-*
 manifest-backup-*
+# ⛔ Seal signing keys (2026-12-20). docker-compose.example.yml keeps the key at
+#   ./secrets/membot_seal_key.pem, inside this folder; it is mounted at run time and must
+#   never be baked into an image. .gitignore already excludes *.pem and *.key.
+secrets
+*.pem
+*.key

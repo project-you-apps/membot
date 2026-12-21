@@ -887,6 +887,9 @@ def save_cartridge(output_dir: str, name: str, embeddings: np.ndarray, texts: li
             raise ValueError(f"extra_members may not replace built-in members: {clash}")
         save_kwargs.update(extra_members)
 
+    # ⛔ A rebuild never lands on a sealed cart (seal.py). Raises seal.SealRefusal.
+    import seal
+    seal.refuse_if_sealed(cart_path, "rebuilding it")
     np.savez_compressed(cart_path, **save_kwargs)
 
     # Integrity manifest

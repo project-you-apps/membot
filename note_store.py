@@ -138,6 +138,11 @@ def load(cart_path) -> dict:
 def _write(cart_path, notes) -> None:
     """Atomic replace. A half-written sidecar reads as unreadable, which blocks appends, so
     the write must be all-or-nothing rather than merely usually fine."""
+    # ⛔ The one door every note mutation passes through (add, supersede, share). A cart
+    #   sealed with after_seal="nothing" refuses here; sealed "notes_only", notes still land,
+    #   because they live outside the cart and change no document. Raises seal.SealRefusal.
+    import seal
+    seal.refuse_note_if_nothing_allowed(cart_path, "writing a note")
     path = sidecar_path(cart_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"format": FORMAT, "version": VERSION, "notes": notes}

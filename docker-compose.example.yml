@@ -18,6 +18,13 @@ services:
       # lines to keep creation off.
       MEMBOT_ALLOW_CREATE: "1"
       MEMBOT_PRINCIPAL: ${MEMBOT_PRINCIPAL:?set MEMBOT_PRINCIPAL, the person accountable for created carts}
+    # Sealing (DOCKER.md, "Sealing"). The image looks for its signing key at
+    # /run/secrets/membot_seal_key; without it, sealing is refused and verifying still works.
+    # Make the key once, outside the container, and keep a backup of it:
+    #   python seal.py keygen --out ./secrets/membot_seal_key.pem
+    # then uncomment these two lines and the `secrets:` block at the bottom.
+    # secrets:
+    #   - membot_seal_key
     volumes:
       - membot-cartridges:/data/cartridges   # the carts, plus their drafts and registry
       - membot-runtime:/data/runtime         # logs and other runtime files
@@ -46,3 +53,7 @@ volumes:
   membot-cartridges:
   membot-runtime:
   intake:
+
+# secrets:
+#   membot_seal_key:
+#     file: ./secrets/membot_seal_key.pem    # read-only inside the container

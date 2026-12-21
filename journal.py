@@ -119,8 +119,12 @@ VALID_SURFACES = ("CLI", "VSC", "WEB", "MCP")
 # (cart_create.py): a cart coming into existence, and a cart moving to its next hashed
 # draft, are both events in its history, and the draft chain is only checkable if each one
 # is recorded with the hash it replaced.
+#
+# `seal` was added 2026-12-20 (seal.py). Sealing is one-way, so the act of sealing is the
+# first event a reviewer looks for -- and it is what lets a cart whose seal FILE was
+# deleted still be recognized as sealed: the journal says so, and the cart refuses to load.
 VALID_OPS = ("store", "tombstone", "corroborate", "supersede", "perm_change", "flag",
-             "note", "create", "draft")
+             "note", "create", "draft", "seal")
 
 # A payload with an inlined embedding is the expected large case (§4: serialize the
 # embedding, do not re-embed on replay -- re-embedding makes replay model-version

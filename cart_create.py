@@ -534,6 +534,12 @@ def add_to_cartridge(name: str, texts=None, files=None, *, writable: bool, write
     if not os.path.exists(final_cart):
         raise Refusal("missing", f"{name!r} is in the registry but its file is gone.",
                       cartridge=name)
+    # ⛔ A sealed cart has no next draft. Checked before anything is journalled or built.
+    import seal
+    try:
+        seal.refuse_if_sealed(final_cart, "add_to_cartridge")
+    except seal.SealRefusal as r:
+        raise Refusal("sealed", r.message, cartridge=name)
     # ⛔ Bytes first, parsing second. If the file is not exactly what we last wrote, refuse
     #   before anything is unpickled.
     if _file_sha256(final_cart) != last["payload"].get("file_sha256"):
@@ -681,7 +687,7 @@ def reply(op: str, fn, *args, **kwargs) -> tuple[str, dict, int]:
         result = fn(*args, **kwargs)
     except Refusal as r:
         code = 500 if r.reason == "incomplete" else (
-            409 if r.reason in ("name_taken", "modified_outside", "limit") else 403
+            409 if r.reason in ("name_taken", "modified_outside", "limit", "sealed") else 403
             if r.reason in ("read_only", "creation_disabled", "no_principal", "not_owner",
                             "outside_import_root") else 400)
         env = {"status": "refused" if r.reason != "incomplete" else "incomplete",

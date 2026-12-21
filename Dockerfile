@@ -54,13 +54,18 @@ RUN useradd --system --uid 10001 --home-dir /opt/membot membot \
  && chown -R membot:membot /data \
  && chmod -R a+rX /opt/membot
 
+# ⛔ MEMBOT_SEAL_KEY_FILE is set so that NO signing key is ever generated inside the
+#   container: one made there would vanish when the container is recreated, and every later
+#   seal would be signed by a different key. With no secret mounted, sealing is refused by
+#   name and verifying still works. See DOCKER.md, "Sealing".
 ENV HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1 \
     MEMBOT_EMBED_BACKEND=st \
     MEMBOT_WARM_EMBEDDER=required \
     MEMBOT_CARTRIDGE_DIRS=/data/cartridges \
     MEMBOT_DATA_DIR=/data/runtime \
-    MEMBOT_IMPORT_DIR=/data/import
+    MEMBOT_IMPORT_DIR=/data/import \
+    MEMBOT_SEAL_KEY_FILE=/run/secrets/membot_seal_key
 
 USER membot
 EXPOSE 8000

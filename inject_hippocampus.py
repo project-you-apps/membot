@@ -127,6 +127,10 @@ def main():
         save_kwargs["pattern0"] = np.frombuffer(pattern0, dtype=np.uint8)
 
     # Save to same path (overwrite)
+    # ⛔ hippocampus carries the TOMBSTONE flag, so rewriting it on a sealed cart would hide
+    #   passages from search. Refused (seal.py).
+    import seal
+    seal.refuse_if_sealed(cart_path, "rewriting its hippocampus")
     np.savez_compressed(cart_path, **save_kwargs)
     size_mb = os.path.getsize(cart_path) / (1024 * 1024)
     print(f"  Saved: {cart_path} ({size_mb:.1f} MB)")

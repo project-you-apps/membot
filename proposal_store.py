@@ -85,6 +85,9 @@ def load(cart_path) -> dict:
 
 
 def _write(cart_path, proposals) -> None:
+    # ⛔ A proposal is commentary, like a note, so it follows the seal's after_seal choice.
+    import seal
+    seal.refuse_note_if_nothing_allowed(cart_path, "filing or resolving a proposal")
     path = sidecar_path(cart_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"format": FORMAT, "version": VERSION, "proposals": proposals}

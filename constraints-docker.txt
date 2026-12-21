@@ -21,3 +21,6 @@ einops==0.8.1
 truststore==0.10.4
 starlette==0.46.2
 uvicorn==0.40.0
+# Added 2026-12-20 for sealing: the version tests/test_seal.py and test_seal_wiring.py pass
+# on. ⚠ Rebuild the image and rerun tests/docker_smoke.py before shipping it.
+cryptography==46.0.3

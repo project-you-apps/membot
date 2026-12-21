@@ -377,6 +377,57 @@ every other write route.
 
 ---
 
+## Sealing a cart
+
+**Why.** A cartridge handed to someone who has to rely on it, such as an auditor, needs two things a
+plain file cannot give: proof that its contents have not changed since a given moment, and proof
+of *who* vouched for them. A hash gives the first. A signature gives the second. A seal is both.
+
+**What sealing does.** It signs the cart's fingerprint (every array in the file), a plain sha256
+of the file's bytes, the state of its journal, the draft history, and the name of the accountable
+principal (`MEMBOT_PRINCIPAL`). The seal is a small file beside the cart, `<cart>.seal.json`.
+
+- **It is one-way.** There is no unseal. A correction is a new cart with its own seal.
+- **A sealed cart's evidence never changes.** Storing, saving over it, adding a draft and
+  rebuilding it are all refused, by name.
+- **Whoever seals chooses what may still change, and it is never the documents.**
+  By default (`after_seal: nothing`) the cart is fully read-only: nothing at all may change
+  after sealing, so "unchanged since sealing" needs no further explaining. `after_seal:
+  notes_only` lets notes, which are kept outside the cart and change no passage and no search
+  result, still be added; `verify` then reports how many arrived since and of what kind. The
+  choice is part of what is signed.
+- **A sealed cart that fails its check is not loaded.** Deleting the seal file does not unseal a
+  cart: the journal records the seal, and the cart is then refused as tampered with.
+
+**Who seals.** The accountable person, never an agent. At the console:
+
+```bash
+MEMBOT_PRINCIPAL="Jane Doe" python seal.py seal cartridges/q3-evidence.cart.npz --confirm q3-evidence
+python seal.py verify cartridges/q3-evidence.cart.npz
+```
+
+An application acting for the principal can seal over HTTP, `POST /v1/cartridges/{name}/seal`,
+but only on a server that requires an API key. No MCP tool seals. Agents can check a seal with
+`verify_cartridge`, and anyone can with `GET /v1/cartridges/{name}/verify`.
+
+**The signing key.** Ed25519. With nothing configured, a key is made on the first seal at
+`~/.membot/seal_ed25519.pem`, outside every cartridge folder. To choose the file, for example a
+secret mounted read-only, set `MEMBOT_SEAL_KEY_FILE`; Membot then never makes a key there and
+refuses to seal if the file is missing. **Back the key up:** seals it made stay checkable without
+it, but new seals from a new key will not match the old key id. Docker: see DOCKER.md, "Sealing".
+
+**Trust.** A valid signature from an unknown key proves only that a cart agrees with itself.
+`verify` says which key signed and whether this server trusts it: its own key, or one listed in
+`MEMBOT_SEAL_TRUSTED_KEYS` (key ids are public; `python seal.py key-id` prints this server's).
+`MEMBOT_REQUIRE_SEAL=sealed` makes a server load only sealed carts; `=trusted`, only carts sealed
+by a trusted key.
+
+⛔ **Tamper-evident, not tamper-proof.** Whoever controls the disk can still delete files. A seal
+makes a change detectable; it cannot make one impossible. For records that must survive, keep
+sealed carts somewhere that cannot delete them, such as a bucket with a retention lock.
+
+---
+
 ## Security posture
 
 Stated plainly, because the previous version of this file was wrong about it.
@@ -657,7 +708,7 @@ one that matters: a fix which simply stopped all saves would pass the first two.
 | **Promotion — session work into a durable personal store** | ⬜ designed |
 | **Auto-mounted personal cart on sign-in** | ⬜ designed |
 | **Verified identity binding (signatures)** | ⬜ designed |
-| **Sealed carts — a one-way, append-only posture** | ⬜ designed |
+| Sealed carts: signed, one-way, checked before loading | ✅ shipped, see "Sealing a cart" |
 | **Loader hardening** | ⬜ in progress |
 | **Change notification to subscribers** | ⬜ designed |
 

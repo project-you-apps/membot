@@ -173,6 +173,12 @@ def mount(cart_path: str, cart_id: Optional[str] = None,
                 f"[multi_cart] Cart '{cart_id}' integrity check FAILED ({verify_msg}) "
                 f"but verify_integrity=False — mounting anyway."
             )
+    # ⭐ GATE 2, the seal. ⛔ Unconditional: verify_integrity=False excuses a stale
+    #   manifest, not a broken seal.
+    import seal
+    seal_ok, seal_msg, _ = seal.mount_gate(cart_path, data.get(LOADED_FP_KEY))
+    if not seal_ok:
+        raise ValueError(f"Cart '{cart_id}': {seal_msg} Refusing to mount.")
 
     state = _new_cart_state()
     state["cart_id"] = cart_id
@@ -701,6 +707,10 @@ def imprint_with_meta(cart_id: str, text: str,
         raise ValueError("text cannot be empty")
 
     state = _mounted_carts[cart_id]
+    # ⛔ Refuse a sealed cart BEFORE the in-memory append, so a refusal leaves RAM and disk
+    #   agreeing. Raises seal.SealRefusal, a ValueError, which callers already report.
+    import seal
+    seal.refuse_if_sealed(state.get("cart_path"), "imprint")
     t0 = time.time()
 
     # 1. Embed the new text
@@ -778,6 +788,9 @@ def _persist_cart(state: dict, per_pattern_meta_addition: Optional[dict] = None,
             f"{state.get('cart_id')}; cannot persist"
         )
         return
+    # ⛔ Backstop: whoever called this, a sealed cart is not rewritten.
+    import seal
+    seal.refuse_if_sealed(cart_path, "persisting a change")
 
     # 1. Load the existing on-disk cart so we can preserve fields we don't have in memory
     existing = np.load(cart_path, allow_pickle=True)

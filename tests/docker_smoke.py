@@ -11,6 +11,10 @@ So everything below that works, works offline -- which is the image's central pr
   C. refuses to start without a key (writable + all interfaces)      -> exit 5
   D. refuses to start without the model (strict warm-up)             -> exit 6
   E. runs with a read-only root filesystem: everything it writes is under /data
+  F. sealing with NO key mounted: refused by name (key_missing), and verify still answers
+  G. sealing with a key mounted read-only at /run/secrets/membot_seal_key, the way
+     docker-compose.example.yml does it: seal, verify (intact, this server's key), remount
+     the sealed cart, and the refusals (seal twice -> 409, add to it -> 409)
 
 Not named test_*.py on purpose: it needs Docker, so the ordinary suite does not run it.
 
@@ -18,10 +22,15 @@ Run from membot/:  python tests/docker_smoke.py [image]      (default image: mem
 NO MARKER GLYPHS IN OUTPUT. This prints to a cp1252 console.
 """
 import json
+import os
 import secrets
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 IMG = sys.argv[1] if len(sys.argv) > 1 else "membot:dev"
 KEY = secrets.token_hex(16)
@@ -101,8 +110,45 @@ out["search"] = s
 print(json.dumps(out))
 '''
 
-vols = [f"mbsmoke-carts-{TAG}", f"mbsmoke-rt-{TAG}", f"mbsmoke-imp-{TAG}"]
-names = [f"mbsmoke-a-{TAG}", f"mbsmoke-c-{TAG}", f"mbsmoke-d-{TAG}", f"mbsmoke-e-{TAG}"]
+SEAL_PROBE = r'''
+import json, sys, urllib.request, urllib.error
+KEY, NAME, MODE = sys.argv[1], sys.argv[2], sys.argv[3]
+def call(method, path, body=None):
+    h = {"Content-Type": "application/json", "Authorization": "Bearer " + KEY}
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request("http://127.0.0.1:8000" + path, data=data, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return r.status, json.loads(r.read().decode("utf-8", "replace") or "{}")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode("utf-8", "replace") or "{}")
+out = {}
+if MODE == "create":
+    out["create"] = call("POST", "/v1/cartridges", {"name": NAME, "files": ["doc.txt"], "session_id": "s9"})
+out["seal"] = call("POST", "/v1/cartridges/%s/seal" % NAME, {"confirm": NAME})
+out["verify"] = call("GET", "/v1/cartridges/%s/verify" % NAME)
+if MODE == "create":
+    out["seal_again"] = call("POST", "/v1/cartridges/%s/seal" % NAME, {"confirm": NAME})
+    out["add"] = call("POST", "/v1/cartridges/%s/documents" % NAME, {"files": ["doc.txt"], "session_id": "s9"})
+    out["mount"] = call("POST", "/api/mount", {"name": NAME, "session_id": "s9"})
+print(json.dumps(out))
+'''
+
+
+def seal_probe(container, name, mode):
+    r = docker("exec", container, "python", "-c", SEAL_PROBE, KEY, name, mode)
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except Exception:
+        print("seal probe output:", r.stdout[-600:], r.stderr[-600:])
+        return {}
+
+
+vols = [f"mbsmoke-carts-{TAG}", f"mbsmoke-rt-{TAG}", f"mbsmoke-imp-{TAG}", f"mbsmoke-carts2-{TAG}",
+        f"mbsmoke-rt2-{TAG}"]
+names = [f"mbsmoke-a-{TAG}", f"mbsmoke-c-{TAG}", f"mbsmoke-d-{TAG}", f"mbsmoke-e-{TAG}",
+         f"mbsmoke-g-{TAG}"]
+KEYDIR = tempfile.mkdtemp(prefix="mbsmoke-key-")
 try:
     for v in vols:
         docker("volume", "create", v, check_rc=True)
@@ -147,6 +193,18 @@ try:
         ss, sb = out.get("search", [0, ""])
         check("B3 search it, offline, and get the document back", ss == 200 and WORD in sb, (ss, sb[:300]))
 
+        # ---- F: sealing with NO key mounted. The image points MEMBOT_SEAL_KEY_FILE at
+        #   /run/secrets/membot_seal_key, and nothing is there in this container.
+        f = seal_probe(a, "smoke", "existing")
+        fs, fb = f.get("seal", [0, {}])
+        check("F1 no key mounted: seal refused by name (key_missing), nothing sealed",
+              fb.get("reason") == "key_missing", (fs, fb))
+        vs, vb = f.get("verify", [0, {}])
+        check("F2 ...and verify still answers: 200, not sealed",
+              vs == 200 and vb.get("sealed") is False, (vs, vb))
+        ls = docker("exec", a, "ls", "-a", "/opt/membot").stdout
+        check("F3 no key was generated inside the container", ".membot" not in ls.split(), ls)
+
     # ---- C: no key -> refuses to start
     c = names[1]
     docker("run", "-d", "--name", c, "--network", "none",
@@ -174,11 +232,56 @@ try:
     st = wait_healthy(e)
     elog = docker("logs", e).stdout + docker("logs", e).stderr
     check("E1 healthy with a read-only root filesystem", st == "healthy", (st, elog[-400:]))
+
+    # ---- G: sealing with the key mounted read-only, as the compose example does it.
+    #   The key is made on the HOST with the repo's own seal.py, exactly as DOCKER.md says.
+    keyfile = os.path.join(KEYDIR, "membot_seal_key.pem")
+    kg = subprocess.run([sys.executable, os.path.join(HERE, "seal.py"), "keygen", "--out", keyfile],
+                        capture_output=True, text=True, cwd=HERE)
+    host_key_id = kg.stdout.strip().splitlines()[-1] if kg.stdout.strip() else ""
+    check("G0 keygen on the host made a key and printed its id",
+          kg.returncode == 0 and host_key_id.startswith("ed25519:"), (kg.returncode, kg.stderr[-300:]))
+    g = names[4]
+    docker("run", "-d", "--name", g, "--network", "none",
+           "-e", f"MEMBOT_API_KEY={KEY}", "-e", "MEMBOT_ALLOW_CREATE=1",
+           "-e", "MEMBOT_PRINCIPAL=Smoke Test Principal",
+           "-v", f"{keyfile}:/run/secrets/membot_seal_key:ro",
+           "-v", f"{vols[3]}:/data/cartridges", "-v", f"{vols[4]}:/data/runtime",
+           "-v", f"{vols[2]}:/data/import:ro", IMG, check_rc=True)
+    st = wait_healthy(g)
+    check("G1 healthy with the key mounted read-only", st == "healthy", st)
+    if st == "healthy":
+        r = seal_probe(g, "sealme", "create")
+        cs, cb = r.get("create", [0, {}])
+        check("G2 create a cart to seal", cs == 200, (cs, cb))
+        ss, sb = r.get("seal", [0, {}])
+        check("G3 seal it: 200, state sealed, by the principal, with the HOST key's id",
+              ss == 200 and sb.get("state") == "sealed"
+              and sb.get("sealed_by") == "Smoke Test Principal"
+              and sb.get("key_id") == host_key_id, (ss, sb))
+        vs, vb = r.get("verify", [0, {}])
+        check("G4 verify: intact, evidence unchanged, signed by this server's key",
+              vs == 200 and vb.get("seal_intact") is True
+              and (vb.get("evidence") or {}).get("unchanged") is True
+              and (vb.get("signature") or {}).get("trust") == "this_server", (vs, vb))
+        s2, b2 = r.get("seal_again", [0, {}])
+        check("G5 sealing again: 409 already_sealed", s2 == 409
+              and b2.get("reason") == "already_sealed", (s2, b2))
+        as_, ab = r.get("add", [0, {}])
+        check("G6 adding a document to the sealed cart: 409 sealed", as_ == 409
+              and ab.get("reason") == "sealed", (as_, ab))
+        ms, mb_ = r.get("mount", [0, {}])
+        check("G7 the sealed cart mounts (the seal check passes inside the container)",
+              ms == 200, (ms, mb_))
+        glog = docker("logs", g).stdout + docker("logs", g).stderr
+        check("G8 the private key never appears in the log",
+              "PRIVATE KEY" not in glog and KEY not in glog)
 finally:
     for n in names:
         docker("rm", "-f", n)
     for v in vols:
         docker("volume", "rm", "-f", v)
+    shutil.rmtree(KEYDIR, ignore_errors=True)
 
 print()
 print(f"{_passes} passed, {len(_fails)} failed")
