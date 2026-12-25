@@ -5,6 +5,12 @@ README's "Recent fixes worth pulling" tells the longer story behind the importan
 
 ⛔ marks a fix for something that could lose data or leave a server more open than it looked.
 
+## 2026-12-25
+- **The server is MIT again.** It was under the Business Source License 1.1 from 2026-11-17. Every
+  version published under the BSL is now also available under the MIT Licence, so the fixes made
+  in that window, including the 2026-12-02 `save_cartridge` guard against overwriting a cart with
+  an expired, empty session, can be taken by anyone. The GPU engine in `bin/` stays proprietary.
+
 ## 2026-12-20
 - Sealed carts. A seal is an Ed25519 signature over a cart's fingerprint, its journal state and
   the accountable principal. One-way: the documents never change, and the sealer chooses

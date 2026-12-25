@@ -724,21 +724,16 @@ one that matters: a fix which simply stopped all saves would pass the first two.
 
 | Component | Licence |
 | --- | --- |
-| Server, tools and utilities | **Business Source License 1.1** — see [LICENSE](LICENSE) |
+| Server, tools and utilities | **MIT** — see [LICENSE](LICENSE) |
 | Optional GPU engine (`bin/*`) | Proprietary — see [bin/LICENSE](bin/LICENSE) |
 
-**Non-production use is free and needs no agreement with us.** Read it, copy it, modify it,
-redistribute it, run it internally, evaluate it, test it, demo it. ⇒ That is what the licence
-calls non-production use, and it covers everything short of charging for it.
+The server is open source under the MIT Licence: use it, change it, ship it, build a product on it.
 
-⚠ **Production use requires a commercial licence.** If Membot is part of a product or service you
-charge for, or any revenue-generating application, [contact us](mailto:andy@project-you.app).
-⭐ We would rather hear from you than not — the point of the licence is to start a conversation,
-not to stop you evaluating.
+ⓘ **Back to MIT on 2026-12-25.** From 2026-11-17 to 2026-12-25 the server was published under the
+Business Source License 1.1. Every version published in that window is now also available under
+the MIT Licence, so nobody has to choose between a fix and a licence.
 
-ⓘ **It does not stay closed.** On the Change Date in [LICENSE](LICENSE), each version becomes
-available under the MIT Licence. The licence applies per version, so each release carries its
-own date.
-
-⛔ **The GPU engine in `bin/` is not covered by the above** and is not part of the Licensed Work.
-It is proprietary, it is optional, and it is not in the retrieval path.
+⛔ **The GPU engine in `bin/` is not covered by the MIT Licence.** It is proprietary, it is optional,
+and it is not in the retrieval path. The GPU engine is free for personal, educational and
+non-commercial use. Commercial use of the engine requires a separate licence —
+[contact us](mailto:andy@project-you.app).
