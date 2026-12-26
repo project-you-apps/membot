@@ -219,22 +219,56 @@ def test_rewriting_the_last_entry_is_detected():
 
 
 def test_credentials_do_not_reach_a_note_body():
-    """A note box is an input box, and the spec is explicit that there is no classifier at
-    the boundary -- that is a deliberate ruling, not an oversight. So this test PINS THE
-    CURRENT BEHAVIOUR rather than asserting a filter exists: if someone later wires
-    redaction into notes, this test should be updated deliberately, not silently."""
+    """⭐ CHANGED ON PURPOSE, 2026-12-25 (Andy). Until then this test pinned the opposite: no filter
+    on note bodies, from a 2026-11-01 reading of "no classifier at the boundary". Andy's rulings
+    since are that the boundary has no CLASSIFIER (nothing judges what looks sensitive), while
+    matching known credential formats byte for byte is allowed, as memory_store does; and that
+    note bodies are filtered BY DEFAULT, an operator may turn it off, and it is said aloud when off.
+    So a note body now has the key replaced, and the author is told."""
     cart = _fresh_cart()
     _mount(SEAT_A, cart)
     fake = "sk-ant-api03-" + "FAKE" + ("q7Zx" * 20) + "AA"
-    _call("note_add", idx=0, kind="caution", body=f"the key was {fake}", session_id=SEAT_A)
+    os.environ.pop("MEMBOT_NOTE_REDACT", None)                      # the default
+    reply = _call("note_add", idx=0, kind="caution", body=f"the key was {fake}", session_id=SEAT_A)
 
     stored = note_store.list_notes(cart, seat=SEAT_A)[0]["body"]
-    assert fake in stored, (
-        "a note body IS being filtered. That may be an improvement, but it is a change "
-        "from the ruled design (no classifier at the boundary; permissions are the "
-        "control) and this test should be updated on purpose."
-    )
+    assert fake not in stored, "the key reached the note body with note filtering at its default"
+    assert "[REDACTED:" in stored, f"no redaction marker: {stored!r}"
+    assert "the key was" in stored, "the surrounding words were lost"
+    assert "replaced with fingerprints" in reply, f"the author was not told: {reply!r}"
 
+
+def test_note_filtering_off_is_said_aloud():
+    """The operator's switch: MEMBOT_NOTE_REDACT=off stores the body as typed, and EVERY reply
+    says filtering is off, so nobody writes a key into a note believing it was caught."""
+    cart = _fresh_cart()
+    _mount(SEAT_A, cart)
+    fake = "sk-ant-api03-" + "FAKE" + ("q7Zx" * 20) + "AA"
+    os.environ["MEMBOT_NOTE_REDACT"] = "off"
+    try:
+        reply = _call("note_add", idx=0, kind="caution", body=f"the key was {fake}", session_id=SEAT_A)
+        clean_reply = _call("note_add", idx=0, kind="why", body="nothing secret here", session_id=SEAT_A)
+        status = _call("get_status", session_id=SEAT_A)
+    finally:
+        os.environ.pop("MEMBOT_NOTE_REDACT", None)
+    bodies = [n["body"] for n in note_store.list_notes(cart, seat=SEAT_A)]
+    assert any(fake in b for b in bodies), "filtering was off, yet the body was changed"
+    assert "Note filtering is OFF" in reply, f"the reply did not say filtering is off: {reply!r}"
+    assert "Note filtering is OFF" in clean_reply, "only said when a key was present: it must be every reply"
+    assert "Note filtering: OFF" in status, f"get_status does not show it: {status[-160:]!r}"
+
+
+def test_a_typo_leaves_note_filtering_on():
+    """Fails closed: only the exact value "off" turns it off."""
+    cart = _fresh_cart()
+    _mount(SEAT_A, cart)
+    fake = "sk-ant-api03-" + "FAKE" + ("q7Zx" * 20) + "AA"
+    os.environ["MEMBOT_NOTE_REDACT"] = "of"
+    try:
+        _call("note_add", idx=0, kind="caution", body=f"the key was {fake}", session_id=SEAT_A)
+    finally:
+        os.environ.pop("MEMBOT_NOTE_REDACT", None)
+    assert fake not in note_store.list_notes(cart, seat=SEAT_A)[0]["body"], "a typo turned filtering off"
 
 if __name__ == "__main__":
     failures = 0

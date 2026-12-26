@@ -38,6 +38,8 @@ box often describes very little about what is actually running there.
 | `membot_rest_bridge.py --host` | **`127.0.0.1`.** ⛔ The bind was **hard-coded to `0.0.0.0` with no flag at all** from 2026-03-31 until this change | **2026-11-14** | see git log |
 | **writes from a browser page** | ⛔ **refused.** A write route returns **403** if `Origin` is present and not allow-listed, and **415** unless `Content-Type: application/json`. Applies to `/api/store`, `/api/sync`, `/api/save`, `/api/mount` and `POST /v1/notes` | **2026-11-17** | this change |
 | `MEMBOT_ALLOWED_ORIGINS` | **unset**, which allows the browser-**extension** schemes (`chrome-extension://`, `moz-extension://`, `safari-web-extension://`) and nothing else. Set it to a comma-separated list of exact origins to replace that default entirely | **2026-11-17** | this change |
+| credentials in stored text | **replaced with a fingerprint at every door that writes text**: `memory_store` and `/api/store`, the cart builder, agent cart creation, Pattern I (tool and REST), a new Mempack's starter briefing and Pattern I, Membox imprints, note bodies and corrections. Known formats only, matched byte for byte; **no classifier**. A scan that fails refuses the write | **2026-12-25** (5 doors added; the first on 2026-11-01) | see git log |
+| `MEMBOT_NOTE_REDACT` | **on.** Note and correction bodies are filtered like any other text. `off` stores them as typed, and then **every note and correction reply says filtering is off**, as does `get_status`. Only the exact value `off` turns it off | **2026-12-25** | see git log |
 
 ---
 

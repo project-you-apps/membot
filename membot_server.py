@@ -1389,6 +1389,70 @@ def redaction_log_path():
     return os.path.join(default_save_dir(), redact.DEFAULT_LOG_NAME)
 
 
+
+def _ingest_redact(text, label):
+    """Scan `text` for credentials before it is stored, at ANY door. Returns (clean, refusal, found).
+
+    ⭐ ONE copy of the policy for every door that writes text (2026-12-25). The census of that day
+    found memory_store, the builder and agent cart creation redacting, and five doors that did not:
+    Pattern I (tool and REST), a new Mempack's starter briefing and Pattern I, Membox imprints, note
+    bodies, and correction bodies. Two copies of a policy drift (ingest_mode.py), so every door,
+    memory_store included, calls this one.
+
+    · AT INGEST, NEVER AT RETRIEVAL, and tier 2 only (`origin=""`): see memory_store for why.
+    · FAILS CLOSED: if the scan raises, `refusal` is a message for the caller and nothing may be
+      stored. Refusing is recoverable; storing a credential is not.
+    · A found credential is replaced by its fingerprint, so the context survives. Only the KINDS
+      are logged, never a value, and the review trail is appended (a failed append is logged
+      loudly but does not fail the write).
+    """
+    # `found` is the list of findings (kinds only are ever logged), so a caller can record that a
+    # write was redacted, as memory_store's journal does. Empty when nothing was found.
+    if not text:
+        return text, None, []
+    try:
+        clean, secrets = redact.redact_text(text, origin="")
+    except Exception as scan_err:                      # noqa: BLE001
+        log.error(f"{label}: redaction scan failed, refusing the write: {scan_err}")
+        return None, ("Refused: the ingest redaction scan failed, so this text was not stored. "
+                      "Storing unscanned text is not safe. See the server log."), []
+    if not secrets:
+        return text, None, []
+    kinds = sorted({f.get("kind", "?") for f in secrets})
+    log.warning(f"{label}: redacted {len(secrets)} credential(s) before storing: {', '.join(kinds)}")
+    try:
+        redact.append_review_log(secrets, origin="", label=label, log_path=redaction_log_path())
+    except Exception as log_err:                       # noqa: BLE001
+        log.error(f"{label}: redaction review log append FAILED: {log_err}")
+    return clean, None, secrets
+
+
+# ⭐ NOTE FILTERING: ON BY DEFAULT, OFF ONLY BY THE OPERATOR, AND SAID ALOUD WHEN OFF (Andy, 2026-12-25).
+#   A note box is an input box, so note and correction bodies are scanned like any other ingest. A
+#   server can turn that off (MEMBOT_NOTE_REDACT=off) -- but then every note reply says so, the tool
+#   descriptions say how, and get_status shows it, so no human, model or agent writes a key into a
+#   note believing it was caught. FAILS CLOSED: only the exact value "off" turns it off; a typo
+#   leaves it on.
+NOTE_FILTER_OFF_NOTICE = ("⚠ Note filtering is OFF on this server (MEMBOT_NOTE_REDACT=off): "
+                          "credentials in note text are stored as typed.")
+
+
+def _note_redaction_on():
+    return os.environ.get("MEMBOT_NOTE_REDACT", "on").strip().lower() != "off"
+
+
+def _note_redact(text, label):
+    """For note and correction bodies. Returns (clean, refusal, notice). `notice` is a sentence to
+    append to the reply: that filtering is off, or which kinds of credential were replaced. A silent
+    redaction is content quietly eaten (Studio's note ruling, 2026-11-05), so the author is told."""
+    if not _note_redaction_on():
+        return text, None, NOTE_FILTER_OFF_NOTICE
+    clean, refusal, found = _ingest_redact(text, label)
+    if refusal or not found:
+        return clean, refusal, ""
+    kinds = ", ".join(sorted({f.get("kind", "?") for f in found}))
+    return clean, None, f"Credentials in the text were replaced with fingerprints before storing ({kinds})."
+
 def _private_dir(path):
     """Make `path` a directory only this account can enter, or refuse to start.
 
@@ -7590,7 +7654,20 @@ def propose_correction(idx: int, kind: str, body: str, suggested_text: str = "",
     `body` should say what is wrong AND why you think so — an owner reading a queue of these
     needs to judge without re-deriving your reasoning. `suggested_text` is optional and is
     never applied automatically.
+
+    Credentials in `body` and `suggested_text` are replaced with fingerprints before the proposal
+    is stored, and the reply says which kinds. A server can turn this off with
+    MEMBOT_NOTE_REDACT=off; when it is off, every reply from this tool says so.
     """
+    # Credentials are redacted at this door too, body and suggested text, unless the operator
+    # turned note filtering off (2026-12-25; see _note_redact).
+    body, _refusal, _notice = _note_redact(body, "propose_correction")
+    if _refusal:
+        return _refusal
+    suggested_text, _refusal, _notice2 = _note_redact(suggested_text, "propose_correction")
+    if _refusal:
+        return _refusal
+    _notice = " ".join(dict.fromkeys(n for n in (_notice, _notice2) if n))
     session_id = _resolve_session_id(session_id)
     state = _get_session(session_id)
     if not state.get("texts"):
@@ -7616,7 +7693,8 @@ def propose_correction(idx: int, kind: str, body: str, suggested_text: str = "",
 
     return (f"Filed proposal {entry['id']} ({kind}) against passage {idx}. "
             f"Nothing was changed — an owner reviews it in the studio. "
-            f"It will also ride along with future search results that return this passage.")
+            f"It will also ride along with future search results that return this passage."
+            + (f" {_notice}" if _notice else ""))
 
 
 @mcp.tool()
@@ -7681,7 +7759,16 @@ def note_add(idx: int, kind: str, body: str, scope: str = "private",
 
     Notes are append-only. To correct one, write a new note; nothing is edited in place,
     and a correction cannot widen who can see the original.
+
+    Credentials in the body (API keys, tokens and other known formats) are replaced with
+    fingerprints before the note is stored, and the reply says which kinds. A server can turn
+    this off with MEMBOT_NOTE_REDACT=off; when it is off, every reply from this tool says so.
     """
+    # Credentials are redacted at this door too, unless the operator turned note filtering off
+    # (2026-12-25; see _note_redact).
+    body, _refusal, _notice = _note_redact(body, "note_add")
+    if _refusal:
+        return _refusal
     session_id = _resolve_session_id(session_id)
     state = _get_session(session_id)
     if not state.get("texts"):
@@ -7717,7 +7804,8 @@ def note_add(idx: int, kind: str, body: str, scope: str = "private",
 
     where = "only you can see it" if entry["scope"] == "private" else "shared with the cart"
     return (f"Note {entry['id']} ({kind}) attached to passage {idx} — {where}. "
-            f"It will ride along with future search results that return this passage.")
+            f"It will ride along with future search results that return this passage."
+            + (f" {_notice}" if _notice else ""))
 
 
 @mcp.tool()
@@ -9519,6 +9607,11 @@ def mempack_update_pattern_i(text: str, session_id: str = "") -> str:
     if len(text) > MAX_TEXT_LENGTH:
         return f"Text too long ({len(text)} chars). Max is {MAX_TEXT_LENGTH}."
 
+    # Credentials are redacted at this door too (2026-12-25): Pattern I is read back into
+    # every session's system prompt, so a key stored here is a key handed to every model.
+    text, _refusal, _ = _ingest_redact(text, "mempack_update_pattern_i")
+    if _refusal:
+        return _refusal
     session_id = _resolve_session_id(session_id)
     state = _get_session(session_id)
 
@@ -9646,30 +9739,15 @@ def memory_store(content: str, tags: str = "", session_id: str = "") -> str:
     # ⇒ FAILS CLOSED. If the scan itself raises we refuse the store rather than storing
     #   unscanned text. Refusing is recoverable and the caller is told; storing a
     #   credential is not recoverable, because the embedding has already learned it.
-    try:
-        _clean, _secrets = redact.redact_text(content, origin="")
-    except Exception as _scan_err:                     # noqa: BLE001
-        log.error(f"memory_store: redaction scan failed, refusing the store: {_scan_err}")
-        return ("Refused: the ingest redaction scan failed, so this text was not stored. "
-                "Storing unscanned text is not safe. See the server log.")
-    if _secrets:
-        # The passage is KEPT with the value replaced by a fingerprint, so the context
-        # ("we set the API key and deploys started working") survives as useful memory and
-        # "was this value ever in our corpus?" stays answerable without the value being in
-        # it. ⛔ Never log the value -- only kinds.
-        content = _clean
-        _kinds = sorted({f.get("kind", "?") for f in _secrets})
-        log.warning(f"memory_store: redacted {len(_secrets)} credential(s) "
-                    f"before embedding: {', '.join(_kinds)}")
-        # The review trail. Ingest redaction is destructive and unreviewable by nature,
-        # so the one durable record that it happened must not depend on a log level.
-        # ⛔ Never fail the store because the audit append failed -- but say so loudly,
-        # because a redaction nobody can review is the part an auditor asks about.
-        try:
-            redact.append_review_log(_secrets, origin="", label="memory_store",
-                                     log_path=redaction_log_path())
-        except Exception as _log_err:                  # noqa: BLE001
-            log.error(f"memory_store: redaction review log append FAILED: {_log_err}")
+    # ⭐ Since 2026-12-25 the scan itself is _ingest_redact, shared by every door; the reasons
+    #   above are why it is written the way it is.
+    content, _refusal, _secrets = _ingest_redact(content, "memory_store")
+    if _refusal:
+        return _refusal
+    # A found credential leaves the passage KEPT with the value replaced by a fingerprint, so
+    # the context ("we set the API key and deploys started working") survives as useful memory,
+    # and "was this value ever in our corpus?" stays answerable without the value being in it.
+    # The review trail is appended; a failed append is logged loudly but never fails the store.
 
     session_id = _resolve_session_id(session_id)
     state = _get_session(session_id)
@@ -11125,6 +11203,13 @@ def membox_imprint(cart_id: str, text: str, agent_id: str,
         timeout_ms: How long to wait for the write lock (default 5000)
     """
     log.info(f"membox_imprint(cart_id={cart_id}, agent={agent_id}, text_len={len(text)})")
+    # Credentials are redacted at this door too (2026-12-25), the text and the reasoning.
+    text, _refusal, _ = _ingest_redact(text, "membox_imprint")
+    if _refusal:
+        return _refusal
+    reasoning, _refusal, _ = _ingest_redact(reasoning, "membox_imprint")
+    if _refusal:
+        return _refusal
     try:
         result = _mb.imprint(
             cart_id, text=text, agent_id=agent_id,
@@ -11375,7 +11460,9 @@ def get_status(session_id: str = "") -> str:
         f"Sessions: {active_sessions} | "
         f"Session: {session_id} | "
         f"Search: cosine+hamming 70/30+kw | "
-        f"Embed: nomic-embed-text-v1.5 via SentenceTransformer"
+        f"Embed: nomic-embed-text-v1.5 via SentenceTransformer | "
+        # Said here too, so an agent that checks status before writing a note knows (2026-12-25).
+        f"Note filtering: {'on' if _note_redaction_on() else 'OFF (credentials in notes are stored as typed)'}"
     )
 
 
@@ -12179,11 +12266,19 @@ async def rest_mempack_create(request: Request) -> JSONResponse:
         # by name/email instead of UUID prefix.
         _claims_for_provision = _get_user_claims_from_request(request) or {}
         _meta_for_provision = _claims_for_provision.get("user_metadata") or {}
+        # Credentials are redacted at this door too (2026-12-25): the starter briefing and Pattern I
+        # a caller supplies become the new Mempack's first patterns.
+        _briefing, _refusal, _ = _ingest_redact(data.get("briefing"), "rest_mempack_create")
+        if not _refusal:
+            _pattern_i, _refusal, _ = _ingest_redact(data.get("pattern_i"), "rest_mempack_create")
+        if _refusal:
+            return JSONResponse({"status": "error", "error": _refusal},
+                                status_code=500, headers=_cors_headers())
         starter = _build_starter_mempack_bytes(
             owner_id=owner_id,
             name=clean_name,
-            briefing=data.get("briefing"),
-            pattern_i_text=data.get("pattern_i"),
+            briefing=_briefing,
+            pattern_i_text=_pattern_i,
             email=_claims_for_provision.get("email"),
             full_name=_meta_for_provision.get("full_name") or _meta_for_provision.get("name"),
         )
@@ -13485,6 +13580,11 @@ async def rest_mempack_pattern_i_update(request: Request) -> JSONResponse:
                     f"text too long ({len(text)} chars; max {MAX_TEXT_LENGTH})"},
                 status_code=400, headers=_cors_headers(),
             )
+        # Credentials are redacted at this door too (2026-12-25), as in the MCP tool.
+        text, _refusal, _ = _ingest_redact(text, "rest_mempack_pattern_i")
+        if _refusal:
+            return JSONResponse({"status": "error", "error": _refusal},
+                                status_code=500, headers=_cors_headers())
 
         try:
             result = _mempack_replace_blobless(

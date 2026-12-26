@@ -10,6 +10,12 @@ README's "Recent fixes worth pulling" tells the longer story behind the importan
   version published under the BSL is now also available under the MIT Licence, so the fixes made
   in that window, including the 2026-12-02 `save_cartridge` guard against overwriting a cart with
   an expired, empty session, can be taken by anyone. The GPU engine in `bin/` stays proprietary.
+- ⛔ Credentials are now replaced with a fingerprint at five more doors: Pattern I (the tool and
+  `POST /api/mempack/{id}/pattern-i`), a new Mempack's starter briefing and Pattern I, Membox
+  imprints (text and reasoning), note bodies, and correction bodies. One shared scan serves every
+  door, `memory_store` included. A scan that fails refuses the write.
+- Note and correction bodies are filtered by default. `MEMBOT_NOTE_REDACT=off` stores them as typed,
+  and then every note reply and `get_status` say so. When a body is redacted, the reply names the kinds.
 
 ## 2026-12-20
 - Sealed carts. A seal is an Ed25519 signature over a cart's fingerprint, its journal state and
