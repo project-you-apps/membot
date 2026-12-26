@@ -3066,10 +3066,13 @@ async def _search_impl(request: Request, envelope: str = "api") -> JSONResponse:
         state = _get_session(session_id)
         # Defense-in-depth: if the slot somehow holds another user's Mempack,
         # refuse the read. Belt + suspenders.
-        if state.get("mempack_id") and state.get("owner_id") and user_id and state["owner_id"] != user_id:
+        # ⛔ (2026-12-25) No `and user_id` any more: with it, an ANONYMOUS caller skipped
+        #   the check entirely, which is exactly the caller it most needs to stop.
+        #   A Mempack is read over REST by its signed-in owner and nobody else.
+        if state.get("mempack_id") and state.get("owner_id") and state["owner_id"] != user_id:
             log.warning(
                 f"OWNERSHIP DENIED (search): session={session_id[:14]} holds "
-                f"mempack owned by {state['owner_id'][:8]}, caller={user_id[:8]}"
+                f"mempack owned by {state['owner_id'][:8]}, caller={(user_id or 'anonymous')[:9]}"
             )
             return JSONResponse(
                 {"status": "error", "error": "Forbidden — mounted Mempack belongs to another user"},
@@ -4027,7 +4030,11 @@ async def rest_mount(request: Request) -> JSONResponse:
         session_id = _rest_seat(request, data.get("session_id", ""))
         # Mempack scoping: a signed-in caller can only see THEIR Mempacks.
         # Anonymous callers can still mount knowledge carts (no owner_id scope).
-        owner_id = user_id or data.get("owner_id", "")
+        # ⛔ (2026-12-25) The body's owner_id is NOT accepted from an anonymous caller.
+        #   It used to be, so anyone could name a victim's UUID and mount their Mempack.
+        #   An owner is something the caller PROVES (a verified token), never something
+        #   it SAYS. With no owner, mount_cartridge does no Mempack lookup at all.
+        owner_id = user_id or ""
 
         # auto_create (opt-in): mount refuses a missing cartridge, dead-ending new-project
         # onboarding over REST. If asked and the server is writable, initialize an empty knowledge
@@ -4101,10 +4108,11 @@ async def rest_passage(request: Request) -> JSONResponse:
 
         if state["cartridge_name"] is None:
             return JSONResponse({"status": "error", "error": "No cartridge mounted"}, headers=_cors_headers())
-        if state.get("mempack_id") and state.get("owner_id") and user_id and state["owner_id"] != user_id:
+        # ⛔ (2026-12-25) No `and user_id`: see rest_search. Anonymous is refused too.
+        if state.get("mempack_id") and state.get("owner_id") and state["owner_id"] != user_id:
             log.warning(
                 f"OWNERSHIP DENIED (passage): session={session_id[:14]} holds "
-                f"mempack owned by {state['owner_id'][:8]}, caller={user_id[:8]}"
+                f"mempack owned by {state['owner_id'][:8]}, caller={(user_id or 'anonymous')[:9]}"
             )
             return JSONResponse(
                 {"status": "error", "error": "Forbidden — mounted Mempack belongs to another user"},
@@ -7309,8 +7317,16 @@ def mount_cartridge(name: str, session_id: str = "", owner_id: str = "",
     # this name, check user-segmented Mempacks. Exact-name match only here —
     # substring matching against Mempacks risks cross-user collision. When
     # owner_id is provided, scope the search to that user only.
-    if not match:
-        mempack_owner = owner_id or None
+    #
+    # ⛔ NO owner_id ⇒ NO MEMPACK LOOKUP AT ALL (2026-12-25). This used to pass
+    #   `owner_id or None`, and find_mempacks(None) is its admin/debug branch: EVERY
+    #   user's Mempacks, read with the service-role key. An anonymous /api/mount with
+    #   no owner_id therefore mounted another user's uniquely named Mempack (proven by
+    #   a local probe with Supabase stubbed). The May 15 hardening scoped SIGNED-IN
+    #   callers only; this is the half it left open. A Mempack is always somebody's,
+    #   so a lookup with nobody named has no correct answer and must not run.
+    if not match and owner_id:
+        mempack_owner = owner_id
         mempacks = find_mempacks(owner_id=mempack_owner)
         mempack_match = [m for m in mempacks if m["name"] == clean_name]
         if len(mempack_match) > 1:

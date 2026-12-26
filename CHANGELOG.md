@@ -6,6 +6,13 @@ README's "Recent fixes worth pulling" tells the longer story behind the importan
 ⛔ marks a fix for something that could lose data or leave a server more open than it looked.
 
 ## 2026-12-25
+- ⛔ A caller who is not signed in can no longer reach another user's Mempack. On a server with
+  Supabase configured, an anonymous `POST /api/mount` could mount someone else's Mempack, either
+  by naming their user id in the body or by naming no owner at all (which searched every user's
+  Mempacks), and `/api/search` and `/api/passage` checked ownership only for signed-in callers.
+  Now an owner comes only from a verified sign-in, a lookup with no owner finds no Mempacks, and
+  both reads refuse a Mempack to anyone but its owner. Servers without Supabase were never
+  exposed. Test: `tests/test_anonymous_never_reaches_a_mempack.py`.
 - **The server is MIT again.** It was under the Business Source License 1.1 from 2026-11-17. Every
   version published under the BSL is now also available under the MIT Licence, so the fixes made
   in that window, including the 2026-12-02 `save_cartridge` guard against overwriting a cart with
