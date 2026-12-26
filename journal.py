@@ -123,8 +123,14 @@ VALID_SURFACES = ("CLI", "VSC", "WEB", "MCP")
 # `seal` was added 2026-12-20 (seal.py). Sealing is one-way, so the act of sealing is the
 # first event a reviewer looks for -- and it is what lets a cart whose seal FILE was
 # deleted still be recognized as sealed: the journal says so, and the cart refuses to load.
+#
+# `save` was added 2026-12-25. A save rewrites the whole cart file, so it is a mutation, and
+# the 2026-12-01 audit found it was one of the REST writes leaving no durable record
+# (tests/test_rest_writes_are_journaled.py). A plain MOUNT is a read and is still not
+# journaled: mutations only (DESIGN-WAL-2026-09-02 §1). A mount that CREATES a cart
+# journals `create`.
 VALID_OPS = ("store", "tombstone", "corroborate", "supersede", "perm_change", "flag",
-             "note", "create", "draft", "seal")
+             "note", "create", "draft", "seal", "save")
 
 # A payload with an inlined embedding is the expected large case (§4: serialize the
 # embedding, do not re-embed on replay -- re-embedding makes replay model-version

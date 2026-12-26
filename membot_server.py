@@ -4061,6 +4061,12 @@ async def rest_mount(request: Request) -> JSONResponse:
         #   reports whether a file was written, because a caller that created a cart and
         #   then failed to mount it needs to know the file is there.
         status, code = _mount_outcome(result)
+        # ⭐ A mount that CREATED a cart is a mutation: the cart came into existence. Journaled
+        #   once it is mounted, so the entry lands in the new cart's own journal (2026-12-25).
+        #   A plain mount is a read and is not journaled: mutations only (journal.py).
+        if created and status == "ok":
+            _journal_event(session_id, "create", {"cart": name},
+                           {"via": "/api/mount auto_create", "passages": 0})
         payload = {"status": status, "result": result, "created": created}
         if status != "ok":
             # ⭐⭐ THE BUILT-IN APP CHECKS `d.error`, NOT `status`. membot_server.py's own
@@ -10115,6 +10121,13 @@ def save_cartridge(name: str = "", session_id: str = "") -> str:
                          f"person checks it.")
         elif _rec:
             draft_msg = f" Draft {_rec['draft_no']}: {_rec['draft_hash']}."
+
+        # ⭐ A save rewrites the whole cart file, so it is journaled like any other mutation
+        #   (2026-12-25; the 2026-12-01 audit found REST saves left no durable record). On the
+        #   SAVED path, which may be a new name. Never fails the save: _journal_event logs.
+        _journal_event(session_id, "save", {"cart": save_name},
+                       {"passages": len(state["texts"]), "fingerprint": manifest["fingerprint"]},
+                       cart_path=save_path)
 
         # Also save brain weights if GPU is active
         brain_msg = ""

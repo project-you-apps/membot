@@ -16,6 +16,9 @@ README's "Recent fixes worth pulling" tells the longer story behind the importan
   door, `memory_store` included. A scan that fails refuses the write.
 - Note and correction bodies are filtered by default. `MEMBOT_NOTE_REDACT=off` stores them as typed,
   and then every note reply and `get_status` say so. When a body is redacted, the reply names the kinds.
+- Saving a cart and creating one through `/api/mount` with `auto_create` are now journaled (`save`,
+  `create`), like stores. A plain mount is a read and stays out of the journal, which records
+  mutations only.
 
 ## 2026-12-20
 - Sealed carts. A seal is an Ed25519 signature over a cart's fingerprint, its journal state and
