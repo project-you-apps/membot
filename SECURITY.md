@@ -13,7 +13,7 @@ lines that show it. You don't need a working exploit.
 
 ## What to expect
 
-- We aim to acknowledge a report within **3 business days**.
+- We aim to acknowledge a report within **3 to 5 business days**.
 - We will tell you whether we can reproduce it, and keep you informed while we fix it.
 - We are happy to work to your disclosure timeline. When a fix is released we publish a GitHub
   Security Advisory and, where it applies, request a CVE, and we credit you in the advisory and the
