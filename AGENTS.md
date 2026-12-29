@@ -91,8 +91,13 @@ decoration and this one does not feed `score`, so arithmetic against `score` can
 ⓘ `rank_by` is not available on this surface. It exists on the REST and `/v1` HTTP endpoints; see
 [README.md](README.md).
 
-⚠ **The server is read-only unless it was started with `--writable`.** `memory_store` and
-`save_cartridge` will refuse. Notes are a separate path and are usually available.
+⚠ **The server is read-only unless it was started with `--writable`.** Every tool that writes a
+cart or a file (`memory_store`, `save_cartridge`, `create_cartridge`, `membox_imprint`, the
+`federate_*` writers…) will refuse. Notes are a separate path and are usually available.
+⚠ **On a public server without an API key, only searching and reading are offered**: notes, the
+shared multi-cart pool and tools that take a path are refused there and are not listed.
+⚠ **A tool that takes a path accepts only paths inside the server's cartridge directories.** A
+refusal names the argument; do not copy a file somewhere else to get around it.
 
 ### ⚠ If you have stored anything this session, read this before you remount or unmount
 

@@ -5,6 +5,30 @@ README's "Recent fixes worth pulling" tells the longer story behind the importan
 
 ⛔ marks a fix for something that could lose data or leave a server more open than it looked.
 
+## 2026-12-29
+- ⛔ **Read-only mode now blocks every tool that writes, in one place** (GitHub issue #13, a
+  private report by Dmitry Sergeev, found with mcp-scanner). Before this, a read-only server
+  (the default, and a public demo's mode) still let `membox_imprint` add text to a cart and save
+  it, let the `federate_*` tools create files in any folder the server could write to, and let
+  `federate_publish` read local `.json`/`.jsonl` files into a cart; several other writers had no
+  check either. A new gate (`readonly_gate.py`) now runs in front of every tool call on every
+  transport, stdio included, and refuses by default: a tool runs on a read-only server only if it
+  is listed as allowed. Reads, notes and a seat's own state stay available, as before.
+- ⛔ On a public server without an API key (HTTP, not bound to loopback, no `MEMBOT_API_KEY`)
+  only search and read tools are offered or run. Notes, the shared multi-cart pool and every tool
+  that takes a path are refused there, because every caller is anonymous.
+- ⛔ Every tool that takes a path (`multi_mount`, `multi_mount_directory`, `membox_mount`, the
+  `federate_*` tools) accepts only paths inside the cartridge directories (`MEMBOT_CARTRIDGE_DIRS`),
+  the same rule `.pkl` files already had. Loading an `.npz` can run code, so `.npz` files now get
+  it too. Network and UNC paths (`\\server\share`, `//server/share`) are refused before anything
+  resolves them, and `is_trusted_directory` refuses them as well.
+- ⛔ `federate_publish` no longer lets a `machine_id` such as `../..` or an absolute path walk out
+  of the fleet folder: a machine id must be a plain name.
+- Test: `tests/test_read_only_gate_issue13.py` (38 checks; on the previous release it fails,
+  showing a read-only server writing a cart outside its folders).
+- Thanks to Dmitry Sergeev (https://github.com/SergeevDmitry) for the report, found with
+  mcp-scanner (https://github.com/devlab-group/mcp-scanner).
+
 ## 2026-12-25
 - ⛔ A caller who is not signed in can no longer reach another user's Mempack. On a server with
   Supabase configured, an anonymous `POST /api/mount` could mount someone else's Mempack, either

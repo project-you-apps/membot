@@ -192,8 +192,19 @@ def _content_signature(entry: dict) -> str:
 # =============================================================================
 
 def _machine_cart_path(fleet_dir: str, machine_id: str) -> str:
-    """Path to a machine's federated cart inside the fleet directory."""
-    machine_dir = os.path.join(fleet_dir, machine_id)
+    """Path to a machine's federated cart inside the fleet directory.
+
+    ⛔ (2026-12-28, found while fixing GitHub issue #13) `machine_id` comes from the caller and
+      was joined straight onto fleet_dir, so "../.." walked out of even a trusted fleet folder,
+      and an absolute machine_id replaced fleet_dir outright (os.path.join drops the left side).
+      A machine id is a NAME: letters, digits, dot, dash, underscore; not "." or "..".
+    """
+    mid = machine_id if isinstance(machine_id, str) else ""
+    if (not mid or len(mid) > 64 or mid in (".", "..")
+            or any(not (c.isascii() and (c.isalnum() or c in "._-")) for c in mid)):
+        raise ValueError(f"machine_id must be a plain name (letters, digits, . _ -), "
+                         f"got {machine_id!r}")
+    machine_dir = os.path.join(fleet_dir, mid)
     return os.path.join(machine_dir, f"{DEFAULT_MACHINE_CART_NAME}.cart.npz")
 
 

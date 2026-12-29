@@ -871,12 +871,70 @@ def is_trusted_directory(path: str) -> bool:
     ⚠ On a case-insensitive filesystem a differently-cased path fails this check.
     That is a false NEGATIVE, which for a gate is the safe direction.
     """
+    # ⛔ (2026-12-28) A network path is refused BEFORE it is resolved: resolving
+    #   `\\server\share\x.pkl` already makes Windows contact the server (and hand it the
+    #   user's credentials), whatever the answer turns out to be. See is_network_path.
+    if is_network_path(path):
+        return False
     real_path = Path(os.path.realpath(path))
+    if is_network_path(str(real_path)):   # a mapped drive letter can resolve to \\server\share
+        return False
     parents = set(real_path.parents)
     for d in CARTRIDGE_DIRS:
         if Path(os.path.realpath(d)) in parents:
             return True
     return False
+
+
+# ============================================================================
+# PATHS A CALLER HANDS US (2026-12-28)
+# ============================================================================
+# ⛔ WHY THIS EXISTS. A security report (GitHub issue #13, Dmitry Sergeev,
+#   mcp-scanner) showed that multi_mount, membox_mount and the federate_* tools took any
+#   path from the caller: they mounted .npz files from anywhere (an .npz load can run code,
+#   see load_cartridge_safe), created folders anywhere the server could write, and
+#   federate_publish read any .json/.jsonl file on the machine into a cart.
+#   `is_trusted_directory` already guarded .pkl files; nothing guarded the rest.
+#
+# ⇒ ONE check, used by every tool that takes a path: the path must lie inside a trusted
+#   cartridge directory (CARTRIDGE_DIRS, i.e. MEMBOT_CARTRIDGE_DIRS -- "what may I SEE?").
+#   An operator who needs another folder adds it there, deliberately.
+def is_network_path(path: str) -> bool:
+    """True for a UNC / network / device path: `\\\\server\\share`, `//server/share`,
+    `\\\\?\\UNC\\...`, `\\\\?\\...`, `\\\\.\\...` -- any path starting with two separators.
+
+    Checked on the RAW string, before anything resolves it, because on Windows merely
+    resolving a UNC path reaches out to the named server.
+    """
+    if not isinstance(path, str):
+        return False
+    p = path.strip()
+    return len(p) >= 2 and p[0] in "\\/" and p[1] in "\\/"
+
+
+def caller_path_refusal(path, *, what: str, kind: str = "file") -> str | None:
+    """Why a caller-supplied `path` may not be used, or None if it may.
+
+    `kind="file"`: the path must lie strictly inside a trusted cartridge directory.
+    `kind="dir"`:  the directory must BE a trusted cartridge directory or lie inside one.
+    Network paths are refused before resolving. Returns a sentence the tool can return
+    verbatim, naming the argument and the rule (never the resolved real path).
+    """
+    if not isinstance(path, str) or not path.strip():
+        return f"{what}: a path is required."
+    if is_network_path(path):
+        return (f"{what}: network and UNC paths (starting with \\\\ or //) are refused. "
+                f"Use a folder on this machine inside the server's cartridge directories.")
+    real = Path(os.path.realpath(path.strip()))
+    if is_network_path(str(real)):
+        return (f"{what}: that path resolves to a network location, which is refused. "
+                f"Use a folder on this machine inside the server's cartridge directories.")
+    for d in CARTRIDGE_DIRS:
+        root = Path(os.path.realpath(d))
+        if root in real.parents or (kind == "dir" and real == root):
+            return None
+    return (f"{what}: that path is outside the server's cartridge directories, so it is "
+            f"refused. An operator can add a folder with MEMBOT_CARTRIDGE_DIRS.")
 
 
 def load_cartridge_safe(path: str) -> dict:

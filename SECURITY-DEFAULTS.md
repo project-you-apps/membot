@@ -24,6 +24,9 @@ box often describes very little about what is actually running there.
 | writable + non-loopback + no `MEMBOT_API_KEY` | **the server refuses to start** | **2026-10-18** | `9d7c471` |
 | `--port` | `8000` | since 2026-02-10 | `cad1975` |
 | writability | **read-only.** `--writable` is the only thing that enables `memory_store` and `save_cartridge` | since 2026-02-10 | `cad1975` |
+| read-only enforcement | **one gate in front of every tool call, on every transport, refusing by default** (`readonly_gate.py`). Reads, notes and a seat's own state run; every tool that writes a cart or a file is refused; a tool nobody classified is refused. Before this, each tool checked for itself and several did not (GitHub issue #13) | **2026-12-29** | this release |
+| public HTTP without a key | **search and read tools only.** Notes, the shared multi-cart pool and every path-taking tool are refused and not listed | **2026-12-29** | this release |
+| paths from a caller | **inside the cartridge directories only** (`MEMBOT_CARTRIDGE_DIRS`), for every path-taking tool and for `.npz` as well as `.pkl`. Network/UNC paths refused before resolving | **2026-12-29** | this release |
 | mount integrity | **a failed verification refuses the mount.** It used to be logged and ignored | **2026-10-18** | `a70340a` |
 | `--allow-unverified-mount` | **off.** ⚠ When on it is **GLOBAL** — every cart on the host is un-gated, not just the one you had in mind. Prefer the per-cart form below | **2026-10-18** | `a70340a` |
 | `--allow-unverified-cart NAME` | **not set.** Excuses **one** cart by exact name, repeatable; every other cart stays gated, and a name matching no cart is reported at startup | **2026-11-13** | `83368fa` |

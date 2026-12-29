@@ -10680,6 +10680,11 @@ def multi_mount(cart_path: str, cart_id: str = "", role: str = "",
               carts (testing or migration).
     """
     log.info(f"multi_mount({cart_path}, cart_id={cart_id!r}, role={role!r}, verify={verify_integrity})")
+    # ⛔ Only carts inside the cartridge directories (2026-12-28, issue #13): loading an .npz
+    #   from anywhere can run code, and a UNC path reaches out to another machine.
+    _no = _path_refusal(cart_path, what="multi_mount cart_path")
+    if _no:
+        return _no
     try:
         result = _mc.mount(
             cart_path,
@@ -10739,6 +10744,9 @@ def multi_mount_directory(dir_path: str, role: str = "", pattern: str = "*.cart"
         pattern: Glob pattern (default '*.cart' — also try '*.npz', '*.pkl')
     """
     log.info(f"multi_mount_directory({dir_path}, role={role!r}, pattern={pattern!r})")
+    _no = _path_refusal(dir_path, what="multi_mount_directory dir_path", kind="dir")   # issue #13
+    if _no:
+        return _no
     try:
         results = _mc.mount_directory(dir_path, role=role or None, pattern=pattern)
         ok = sum(1 for r in results if r.get("status") == "mounted")
@@ -11009,6 +11017,12 @@ def federate_publish(session_file: str, machine_id: str, fleet_dir: str) -> str:
         fleet_dir: Root of the fleet-learning directory (parent of machine dirs)
     """
     log.info(f"federate_publish({session_file}, {machine_id}, {fleet_dir})")
+    # ⛔ issue #13: the file it READS and the folder it WRITES must both be inside the
+    #   cartridge directories (it used to read any .json/.jsonl on the machine into a cart).
+    _no = (_path_refusal(session_file, what="federate_publish session_file")
+           or _path_refusal(fleet_dir, what="federate_publish fleet_dir", kind="dir"))
+    if _no:
+        return _no
     try:
         result = _fed.publish_session(session_file, machine_id, fleet_dir)
         return (
@@ -11043,6 +11057,13 @@ def federate_consolidate(fleet_dir: str, output_dir: str = "",
             cart, loses individual machine voices).
     """
     log.info(f"federate_consolidate({fleet_dir}, output_dir={output_dir!r}, threshold={similarity_threshold}, mode={mode!r})")
+    # ⛔ issue #13: check the folder it will ACTUALLY write to, including the default
+    #   (federate.consolidate puts it beside fleet_dir: <parent of fleet_dir>/consolidated).
+    _out = output_dir or os.path.join(os.path.dirname(fleet_dir.rstrip("/\\")), "consolidated")
+    _no = (_path_refusal(fleet_dir, what="federate_consolidate fleet_dir", kind="dir")
+           or _path_refusal(_out, what="federate_consolidate output folder", kind="dir"))
+    if _no:
+        return _no
     try:
         result = _fed.consolidate(
             fleet_dir,
@@ -11081,6 +11102,12 @@ def federate_migrate_jsonl(jsonl_dir: str, output_dir: str = "",
             machine directories. Non-destructive — JSONL files are not removed.
     """
     log.info(f"federate_migrate_jsonl({jsonl_dir}, output_dir={output_dir!r}, in_place={in_place})")
+    # ⛔ issue #13: the folder it reads and the folder it writes (default: jsonl_dir itself).
+    _no = (_path_refusal(jsonl_dir, what="federate_migrate_jsonl jsonl_dir", kind="dir")
+           or _path_refusal(output_dir or jsonl_dir, what="federate_migrate_jsonl output folder",
+                            kind="dir"))
+    if _no:
+        return _no
     try:
         result = _fed.migrate_jsonl(
             jsonl_dir,
@@ -11112,6 +11139,9 @@ def federate_load(fleet_dir: str) -> str:
         fleet_dir: Root of the fleet-learning directory (parent of machine dirs)
     """
     log.info(f"federate_load({fleet_dir})")
+    _no = _path_refusal(fleet_dir, what="federate_load fleet_dir", kind="dir")   # issue #13
+    if _no:
+        return _no
     try:
         result = _fed.load_fleet(fleet_dir)
         machine_list = ", ".join(result["machines"]) if result["machines"] else "none"
@@ -11160,6 +11190,10 @@ def membox_mount(cart_path: str, cart_id: str = "", role: str = "",
         verify_integrity: Reject carts with stale manifests (default True)
     """
     log.info(f"membox_mount({cart_path}, cart_id={cart_id!r}, role={role!r}, lease={lease_seconds}s)")
+    # ⛔ issue #13: a Membox cart is written by membox_imprint, so where it comes from matters twice.
+    _no = _path_refusal(cart_path, what="membox_mount cart_path")
+    if _no:
+        return _no
     try:
         result = _mb.mount(
             cart_path,
@@ -11794,6 +11828,53 @@ def _check_rate_limit(client_id: str) -> bool:
         return False
     window.append(now)
     return True
+
+
+import readonly_gate as _rog
+from cart_io import caller_path_refusal as _path_refusal   # 2026-12-28, issue #13
+
+
+def install_read_only_gate(public_keyless: bool = False) -> None:
+    """Put the read-only gate in front of EVERY tool call, on every transport.
+
+    ⛔ WHY (2026-12-28, GitHub issue #13): read-only mode depended on each tool calling
+      `_write_blocked` itself, and membox_imprint, membox_mount and the federate_* tools did not,
+      so a read-only server (the default; the public demo) still wrote. Per-tool checks fail
+      exactly when someone adds a tool and forgets one. This gate refuses BY DEFAULT: see
+      readonly_gate.py for the classes and what read-only means.
+
+    It reads `_server_config` on every call, so a test (or a future runtime switch) that changes
+    read_only takes effect at once. `public_keyless` (HTTP, non-loopback, no MEMBOT_API_KEY) also
+    hides the refused tools from tools/list, so an anonymous caller is never offered them.
+    Idempotent: a second call only updates `public_keyless`.
+    """
+    _server_config["public_keyless"] = bool(public_keyless)
+    if _server_config.get("_read_only_gate_installed"):
+        return
+    from fastmcp.server.middleware import Middleware
+    from fastmcp.exceptions import ToolError
+
+    def _why(name: str) -> str | None:
+        return _rog.refusal(name, read_only=bool(_server_config.get("read_only")),
+                            public_keyless=bool(_server_config.get("public_keyless")))
+
+    class ReadOnlyGate(Middleware):
+        async def on_call_tool(self, context, call_next):
+            name = getattr(context.message, "name", "") or ""
+            why = _why(name)
+            if why:
+                log.warning(f"read-only gate refused tool {name!r}")
+                raise ToolError(why)
+            return await call_next(context)
+
+        async def on_list_tools(self, context, call_next):
+            tools = await call_next(context)
+            if not _server_config.get("public_keyless"):
+                return tools
+            return [t for t in tools if _why(getattr(t, "name", "")) is None]
+
+    mcp.add_middleware(ReadOnlyGate())
+    _server_config["_read_only_gate_installed"] = True
 
 
 def _setup_http_middleware(api_key: str | None):
@@ -13969,7 +14050,8 @@ if __name__ == "__main__":
         _report_warm(embed.warm_at_startup())
 
     if _server_config["read_only"]:
-        log.info("READ-ONLY mode (default): memory_store and save_cartridge disabled. Use --writable to enable.")
+        log.info("READ-ONLY mode (default): every tool that writes a cart or a file is refused "
+                 "(readonly_gate.py). Use --writable to enable.")
     else:
         log.info("WRITABLE mode: memory_store and save_cartridge enabled")
     log.info(f"Cartridge dirs: {CARTRIDGE_DIRS}")
@@ -14137,6 +14219,13 @@ if __name__ == "__main__":
             log.error(f"Auto-mount failed: '{cart_name}' still not found after creation")
             log.error("  Refusing to start. Remove --mount to run without a cartridge.")
             sys.exit(4)
+
+    # ⛔ The read-only gate, on EVERY transport, stdio included (2026-12-28, GitHub issue #13).
+    #   "Public and keyless" uses the same test as the A1 refusal below: HTTP, not loopback, no key.
+    install_read_only_gate(public_keyless=(
+        args.transport != "stdio"
+        and not _bind_is_loopback(args.host)
+        and not os.environ.get("MEMBOT_API_KEY")))
 
     # Setup HTTP middleware if not in stdio mode
     if args.transport != "stdio":
