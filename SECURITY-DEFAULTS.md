@@ -23,10 +23,11 @@ box often describes very little about what is actually running there.
 | `--host` | **`127.0.0.1`** — loopback only. Was `0.0.0.0` | **2026-10-18** | `9d7c471` |
 | writable + non-loopback + no `MEMBOT_API_KEY` | **the server refuses to start** | **2026-10-18** | `9d7c471` |
 | `--port` | `8000` | since 2026-02-10 | `cad1975` |
-| writability | **read-only.** `--writable` is the only thing that enables `memory_store` and `save_cartridge` | since 2026-02-10 | `cad1975` |
-| read-only enforcement | **one gate in front of every tool call, on every transport, refusing by default** (`readonly_gate.py`). Reads, notes and a seat's own state run; every tool that writes a cart or a file is refused; a tool nobody classified is refused. Before this, each tool checked for itself and several did not (GitHub issue #13) | **2026-12-29** | this release |
-| public HTTP without a key | **search and read tools only.** Notes, the shared multi-cart pool and every path-taking tool are refused and not listed | **2026-12-29** | this release |
-| paths from a caller | **inside the cartridge directories only** (`MEMBOT_CARTRIDGE_DIRS`), for every path-taking tool and for `.npz` as well as `.pkl`. Network/UNC paths refused before resolving | **2026-12-29** | this release |
+| writability | **carts read-only.** `--writable` is the only thing that enables `memory_store` and `save_cartridge` | since 2026-02-10 | `cad1975` |
+| write modes | **three, and `get_status` names the one in force.** No flag: carts read-only, notes and a seat's state allowed. `--read-only`: nothing written, not even notes. `--writable`: writes allowed. `--read-only --writable`: **refuses to start** (exit 6). Before this `--read-only` was the default and never read | **2026-12-30** | `v0.9.0` |
+| read-only enforcement | **one gate in front of every tool call, on every transport, refusing by default** (`readonly_gate.py`). Reads, notes and a seat's own state run; every tool that writes a cart or a file is refused; a tool nobody classified is refused. Before this, each tool checked for itself and several did not (GitHub issue #13). HTTP routes that call a gated tool ask the same rule (`POST /v1/notes`, from 0.9.0) | **2026-12-29** | `294a70f` |
+| public HTTP without a key | **search and read tools only.** Notes, the shared multi-cart pool and every path-taking tool are refused and not listed. Notes over HTTP too, from 0.9.0 | **2026-12-29** | `294a70f` |
+| paths from a caller | **inside the cartridge directories only** (`MEMBOT_CARTRIDGE_DIRS`), for every path-taking tool and for `.npz` as well as `.pkl`. Network/UNC paths refused before resolving | **2026-12-29** | `294a70f` |
 | mount integrity | **a failed verification refuses the mount.** It used to be logged and ignored | **2026-10-18** | `a70340a` |
 | `--allow-unverified-mount` | **off.** ⚠ When on it is **GLOBAL** — every cart on the host is un-gated, not just the one you had in mind. Prefer the per-cart form below | **2026-10-18** | `a70340a` |
 | `--allow-unverified-cart NAME` | **not set.** Excuses **one** cart by exact name, repeatable; every other cart stays gated, and a name matching no cart is reported at startup | **2026-11-13** | `83368fa` |
@@ -123,16 +124,19 @@ inferring them from the unit file.
 
 ---
 
-## Four things whose names promise more than they do
+## Four names that promised more than they did, and where each stands now
 
-These are not defaults that changed. They are defaults that **mislead**, which is worse, because
-reading the flag is what convinces you not to check.
+These were not defaults that changed. They were defaults that **misled**, which is worse, because
+reading the flag is what convinces you not to check. Items 1 to 3 are fixed; item 4 is advice
+and always will be. Kept here because older revisions still behave the old way.
 
-### 1 · `--read-only` does nothing
+### 1 · `--read-only` did nothing, until 0.9.0 (2026-12-30)
 
-Only `--writable` is consulted. `--read-only` is accepted, is the argparse default, and has no
-effect on anything. A unit file containing it looks like it is asserting a posture it merely
-inherits. ⇒ **To be sure a server is read-only, confirm `--writable` is absent.**
+Before 0.9.0 only `--writable` was consulted. `--read-only` was accepted, was the argparse
+default, and had no effect, so a unit file reading `--read-only --writable` ran writable.
+Now `--read-only` means nothing is written, not even notes; with `--writable` the server refuses
+to start; and `get_status` reports the mode (`Writes: ...`). ⇒ **On an older revision, confirm
+`--writable` is absent to be sure a server is read-only.**
 
 ### 2 · The API key covers every HTTP route, from 2026-12-14
 

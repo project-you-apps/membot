@@ -93,7 +93,9 @@ decoration and this one does not feed `score`, so arithmetic against `score` can
 
 ⚠ **The server is read-only unless it was started with `--writable`.** Every tool that writes a
 cart or a file (`memory_store`, `save_cartridge`, `create_cartridge`, `membox_imprint`, the
-`federate_*` writers…) will refuse. Notes are a separate path and are usually available.
+`federate_*` writers…) will refuse. Notes are a separate path and are usually available, unless
+the server was started with `--read-only`, which writes nothing at all. `get_status` tells you
+which: its `Writes:` field says `writable`, `notes only`, or `none`.
 ⚠ **On a public server without an API key, only searching and reading are offered**: notes, the
 shared multi-cart pool and tools that take a path are refused there and are not listed.
 ⚠ **A tool that takes a path accepts only paths inside the server's cartridge directories.** A

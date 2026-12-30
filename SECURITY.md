@@ -21,8 +21,10 @@ lines that show it. You don't need a working exploit.
 
 ## Supported versions
 
-Fixes go into the latest release on `main`. Membot is small and moves quickly, so please check the
-current `main` before reporting; older copies are not patched separately.
+Fixes go into the latest release on `main`. Releases are tagged (`v0.9.0` onward; see
+[CHANGELOG.md](CHANGELOG.md)), and a running server reports its version in `get_status` and
+`/v1/version`. Membot is small and moves quickly, so please check the current `main` before
+reporting; older copies are not patched separately.
 
 ## Before you deploy
 
@@ -34,4 +36,5 @@ before putting a Membot server anywhere other people can reach.
 
 - Dmitry Sergeev (https://github.com/SergeevDmitry), found with mcp-scanner
   (https://github.com/devlab-group/mcp-scanner): read-only mode did not block every tool that
-  writes, and path arguments were not limited to the cartridge directories (fixed 2026-12-29).
+  writes, and path arguments were not limited to the cartridge directories (fixed 2026-12-29);
+  and, reading that fix, that `POST /v1/notes` bypassed it over HTTP (fixed in 0.9.0).

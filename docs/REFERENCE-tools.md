@@ -16,28 +16,32 @@ structured-object return type anywhere on this surface.
   - `write` — changes state on disk (a cart, or a sidecar beside it).
   - `process` — changes only in-memory server state (what is mounted, who holds a lock).
     Nothing on disk changes and the change is lost on restart.
-- **Read-only** says whether the tool is refused when the server runs without
-  `--writable`. The gate is a single function with exactly four call sites, so the honest
-  answer for most write tools is **no**.
+- **Read-only** says what happens on a server started without `--writable` (the default).
+  It comes from `readonly_gate.py`, the one gate in front of every tool call, which refuses
+  any tool nobody has classified. On a **public server without an API key**, every tool
+  except the `read` ones is refused and not even listed, whatever this column says.
 
-### What `--read-only` actually blocks
+### The three write modes (from 0.9.0)
 
-Read-only mode is the default. It refuses exactly these:
+| started with | carts and files | notes and a seat's own state |
+| --- | --- | --- |
+| no flag (the default) | read-only | allowed |
+| `--read-only` | read-only | **refused: nothing is written** |
+| `--writable` | writable | allowed |
+| `--read-only --writable` | the server refuses to start | |
 
-| Refused under read-only | |
-| --- | --- |
-| `memory_store` | except when the mounted cart is a Mempack, which is deliberately carved out |
-| `save_cartridge` | |
-| `subcart_export` | because it writes a new cart file |
-| `POST /api/mount` with `auto_create` | the REST cart-creation path |
+`get_status` reports the mode in force (`Writes: ...`). Before 0.9.0 `--read-only` was the
+default and had no effect; before 2026-12-29 several write tools (`membox_imprint`, the
+`federate_*` writers, `subcart_create`, `mempack_update_pattern_i` and others) checked
+nothing and ran on a read-only server. Both are fixed; older revisions still behave that way.
 
-Every other state-changing tool below runs regardless of the flag, including
-`mempack_update_pattern_i` (an in-place overwrite), `note_add`, `note_share`, `seat_hide`,
-`subcart_create`, `subcart_delete`, `propose_correction`, `membox_imprint` and the three
-`federate_*` writers. Treat `--read-only` as "this server will not grow or rewrite a
-knowledge cart", **not** as "this server is immutable". A separate, stronger gate exists
-per mount: `mount_cartridge(..., read_only=True)` refuses all writes to that mount for the
-life of the mount, and there is deliberately no way to unlock it short of remounting.
+⚠ `memory_store`'s Mempack exception (per-user memory on a hosted deployment, writable on a
+read-only server) applies to `POST /api/store` only. Over MCP the gate refuses it like any
+other write.
+
+A separate, stronger gate exists per mount: `mount_cartridge(..., read_only=True)` refuses
+all writes to that mount for the life of the mount, and there is deliberately no way to
+unlock it short of remounting.
 
 ---
 
@@ -64,17 +68,17 @@ life of the mount, and there is deliberately no way to unlock it short of remoun
 
 | Tool | Parameters (defaults) | Effect | Read-only | Returns |
 | --- | --- | --- | --- | --- |
-| `memory_store` | `content`, `tags=""`, `session_id=""` | write | **refused** (except Mempacks) | Embeds and appends one passage to the mounted cart, in memory; `save_cartridge` persists it. `content` is capped at `MEMBOT_MAX_TEXT_LENGTH`. Byte-identical re-stores are skipped as duplicates. Credential redaction runs before the text is embedded, and the store is **refused** if the redaction scan itself fails. This is the one tool that appends a provenance journal record for the write itself. The reply names both a count (`#N`) and the usable address (`idx:N`); the two differ by one, so use the `idx:` value. |
+| `memory_store` | `content`, `tags=""`, `session_id=""` | write | **refused** (the Mempack exception applies to `POST /api/store` only) | Embeds and appends one passage to the mounted cart, in memory; `save_cartridge` persists it. `content` is capped at `MEMBOT_MAX_TEXT_LENGTH`. Byte-identical re-stores are skipped as duplicates. Credential redaction runs before the text is embedded, and the store is **refused** if the redaction scan itself fails. This is the one tool that appends a provenance journal record for the write itself. The reply names both a count (`#N`) and the usable address (`idx:N`); the two differ by one, so use the `idx:` value. |
 | `save_cartridge` | `name=""`, `session_id=""` | write | **refused** | Writes the in-memory cart to disk as `.npz` and regenerates the SHA-256 manifest. `name=""` saves over the mounted name. Bumps the generation counter, which **overwrites** the previous writer stamp rather than appending history. |
 
 ## The why layer: notes and proposals
 
 | Tool | Parameters (defaults) | Effect | Read-only | Returns |
 | --- | --- | --- | --- | --- |
-| `note_add` | `idx`, `kind`, `body`, `scope="private"`, `surface="CLI"`, `session_id=""` | write | allowed | Attaches a sticky note to a passage. `kind` is one of `why`, `context`, `caution`, `decision`, `prediction`. Notes are append-only and born private; nothing but the author's own seat can see a private note. `surface` must be one of `CLI`, `VSC`, `WEB` and is taken from the caller without verification. Requires a cart that exists on disk. Appends a journal record. |
+| `note_add` | `idx`, `kind`, `body`, `scope="private"`, `surface="CLI"`, `session_id=""` | write | allowed; refused with `--read-only` | Attaches a sticky note to a passage. `kind` is one of `why`, `context`, `caution`, `decision`, `prediction`. Notes are append-only and born private; nothing but the author's own seat can see a private note. `surface` must be one of `CLI`, `VSC`, `WEB` and is taken from the caller without verification. Requires a cart that exists on disk. Appends a journal record. |
 | `notes` | `idx=-1`, `session_id=""` | read | allowed | Every note this seat may see — its own private notes plus all shared notes — for the whole cart, or for one passage when `idx` is given. Never another seat's private notes. |
-| `note_share` | `note_id`, `session_id=""` | write | allowed | Promotes one of the caller's own private notes to cart-wide visibility. Only the author may do this. Appends a journal record with operation `perm_change`. |
-| `propose_correction` | `idx`, `kind`, `body`, `suggested_text=""`, `session_id=""` | write | allowed | Files a proposal against a passage and changes nothing else. `kind` is one of `correction`, `outdated`, `duplicate`, `context`, `question`. `suggested_text` is never applied automatically. This exists because the agent surface has no destructive verbs: corrections are reviewed by a human. |
+| `note_share` | `note_id`, `session_id=""` | write | allowed; refused with `--read-only` | Promotes one of the caller's own private notes to cart-wide visibility. Only the author may do this. Appends a journal record with operation `perm_change`. |
+| `propose_correction` | `idx`, `kind`, `body`, `suggested_text=""`, `session_id=""` | write | allowed; refused with `--read-only` | Files a proposal against a passage and changes nothing else. `kind` is one of `correction`, `outdated`, `duplicate`, `context`, `question`. `suggested_text` is never applied automatically. This exists because the agent surface has no destructive verbs: corrections are reviewed by a human. |
 | `proposals` | `status="open"`, `session_id=""` | read | allowed | Proposals filed against the mounted cart. `status` is `open`, `accepted`, `rejected` or `all`. Accepting or rejecting is an owner action elsewhere and is deliberately not reachable from this surface. |
 
 ## Per-seat views
@@ -83,17 +87,17 @@ life of the mount, and there is deliberately no way to unlock it short of remoun
 | --- | --- | --- | --- | --- |
 | `seat_hot_stack` | `top_k=8`, `session_id=""` | read | allowed | What this seat has been working on, ranked by this seat's own attention. Scored only over passages this seat has actually touched. |
 | `firm_hot_stack` | `top_k=10`, `session_id=""` | read | allowed | The roll-up across all seats with an overlay on this cart, ranked by **distinct seats** first and volume second, so forty people reading something once outranks one person reading it forty times. Shows only passages present in the mounted cart, and can surface passages the caller has never opened. |
-| `seat_hide` | `indices`, `unhide=False`, `session_id=""` | write | allowed | Removes passages from this seat's own search results and hot stack. `indices` is a comma-separated list of `idx` values, for example `"3,7,12"`. Nothing is deleted, no other seat's view changes, and `unhide=True` reverses it. Writes to this seat's overlay sidecar. |
+| `seat_hide` | `indices`, `unhide=False`, `session_id=""` | write | allowed; refused with `--read-only` | Removes passages from this seat's own search results and hot stack. `indices` is a comma-separated list of `idx` values, for example `"3,7,12"`. Nothing is deleted, no other seat's view changes, and `unhide=True` reverses it. Writes to this seat's overlay sidecar. |
 | `seat_hidden` | `session_id=""` | read | allowed | What this seat has hidden, so it can be found and undone. |
 
 ## Sub-cartridges
 
 | Tool | Parameters (defaults) | Effect | Read-only | Returns |
 | --- | --- | --- | --- | --- |
-| `subcart_create` | `name`, `indices`, `title=""`, `authored_by="user"`, `session_id=""` | write | allowed | Creates a named selection over the mounted cart, stored as content keys rather than copies. `indices` is a comma-separated list of `idx` values, or the literal `"all"`. `authored_by` records how the selection was made and nothing branches on it. **Not a security boundary** — a sub-cart scopes what you see; separating what someone must not read means putting it in a different cart. |
+| `subcart_create` | `name`, `indices`, `title=""`, `authored_by="user"`, `session_id=""` | write | **refused** | Creates a named selection over the mounted cart, stored as content keys rather than copies. `indices` is a comma-separated list of `idx` values, or the literal `"all"`. `authored_by` records how the selection was made and nothing branches on it. **Not a security boundary** — a sub-cart scopes what you see; separating what someone must not read means putting it in a different cart. |
 | `subcart_list` | `session_id=""` | read | allowed | Sub-cartridges over the mounted cart and how many passages each currently resolves to. Reports manifests that fail to parse rather than skipping them. |
 | `subcart_export` | `name`, `out_name=""`, `session_id=""` | write | **refused** | Materializes a sub-cart into a standalone cart: copies passages and embeddings in, remaps internal link indices, verifies the result and refuses to write if verification fails. Will not overwrite an existing file. Default output name is `<subcart>-export`. Reports unresolved keys and severed links. |
-| `subcart_delete` | `name`, `session_id=""` | write | allowed | Deletes a sub-cart definition by moving its manifest into a `trash/` directory; it is never unlinked. The parent cart and its passages are untouched. |
+| `subcart_delete` | `name`, `session_id=""` | write | **refused** | Deletes a sub-cart definition by moving its manifest into a `trash/` directory; it is never unlinked. The parent cart and its passages are untouched. |
 
 ## Mempacks
 
@@ -103,7 +107,7 @@ tools cannot operate on a Mempack.
 | Tool | Parameters (defaults) | Effect | Read-only | Returns |
 | --- | --- | --- | --- | --- |
 | `mempack_read_pattern_i` | `session_id=""` | read | allowed | The text of Pattern I — the agent's own behavioral instructions, reserved at index 1 of an agent-memory cart — or an explanatory message if the mounted cart is not a Mempack or has no Pattern I yet. |
-| `mempack_update_pattern_i` | `text`, `session_id=""` | write | **allowed** | Overwrites Pattern I **in place**, then round-trips to Supabase: the blob is repacked, the pattern row at index 1 is updated, and the denormalized preview on the Mempack row is refreshed. `text` is capped at 10,000 characters. This is the one destructive overwrite on this surface; it is deliberately *not* gated by read-only mode, and the previous text is preserved only in the Supabase activity log, which the Mempack owner can switch off. |
+| `mempack_update_pattern_i` | `text`, `session_id=""` | write | **refused** | Overwrites Pattern I **in place**, then round-trips to Supabase: the blob is repacked, the pattern row at index 1 is updated, and the denormalized preview on the Mempack row is refreshed. `text` is capped at 10,000 characters. This is the one destructive overwrite on this surface; it is deliberately *not* gated by read-only mode, and the previous text is preserved only in the Supabase activity log, which the Mempack owner can switch off. |
 
 ## Multi-cart pool
 
@@ -126,9 +130,9 @@ persistence helpers do not cover.
 
 | Tool | Parameters (defaults) | Effect | Read-only | Returns |
 | --- | --- | --- | --- | --- |
-| `federate_publish` | `session_file`, `machine_id`, `fleet_dir` | write | allowed | Appends the entries in a `.jsonl` (or a `.json` with an `entries`/`learning_entries` key) to one machine's federated cart under `fleet_dir`. |
-| `federate_consolidate` | `fleet_dir`, `output_dir=""`, `similarity_threshold=0.85`, `mode="preserve"` | write | allowed | Mounts every machine cart in the fleet, finds cross-machine matches above the threshold, and writes a consolidated cart. `mode="preserve"` keeps all variants and records cross-cart agreement as metadata; `mode="collapse"` keeps one representative per matched group, which is smaller and loses the individual machines' versions. `output_dir` defaults to a `consolidated` directory beside the fleet. |
-| `federate_migrate_jsonl` | `jsonl_dir`, `output_dir=""`, `in_place=False` | write | allowed | One-time conversion of per-machine JSONL learning files into carts. The source JSONL files are not removed. |
+| `federate_publish` | `session_file`, `machine_id`, `fleet_dir` | write | **refused** | Appends the entries in a `.jsonl` (or a `.json` with an `entries`/`learning_entries` key) to one machine's federated cart under `fleet_dir`. |
+| `federate_consolidate` | `fleet_dir`, `output_dir=""`, `similarity_threshold=0.85`, `mode="preserve"` | write | **refused** | Mounts every machine cart in the fleet, finds cross-machine matches above the threshold, and writes a consolidated cart. `mode="preserve"` keeps all variants and records cross-cart agreement as metadata; `mode="collapse"` keeps one representative per matched group, which is smaller and loses the individual machines' versions. `output_dir` defaults to a `consolidated` directory beside the fleet. |
+| `federate_migrate_jsonl` | `jsonl_dir`, `output_dir=""`, `in_place=False` | write | **refused** | One-time conversion of per-machine JSONL learning files into carts. The source JSONL files are not removed. |
 | `federate_load` | `fleet_dir` | process | allowed | Mounts every machine's federated cart into the multi-cart pool with `role="federated"`, so one `multi_search` reaches the whole fleet. |
 
 ## Membox: shared carts with locking
@@ -142,10 +146,10 @@ real file lock is held across the write.
 | `membox_mount` | `cart_path`, `cart_id=""`, `role=""`, `lease_seconds=30`, `verify_integrity=True` | process | allowed | Mounts a cart in Membox mode. `lease_seconds` is the auto-release timeout if a lock holder crashes. |
 | `membox_unmount` | `cart_id` | process | allowed | Unmounts and releases the lock if held. Also discards that cart's in-memory write log. |
 | `membox_list` | none | read | allowed | Every Membox-mounted cart with its lock state and write statistics. |
-| `membox_imprint` | `cart_id`, `text`, `agent_id`, `tags=""`, `reasoning=""`, `origin="agent"`, `timeout_ms=5000` | write | **allowed** | Acquires the lock, writes one pattern with per-agent metadata (`agent_id`, write time, `origin`, `tags`, `reasoning`), releases the lock. `agent_id` is required. `origin` is `agent`, `human` or `system`. Returns the new address or an error if the lock could not be taken in time. **`agent_id` is self-declared and not verified.** |
+| `membox_imprint` | `cart_id`, `text`, `agent_id`, `tags=""`, `reasoning=""`, `origin="agent"`, `timeout_ms=5000` | write | **refused** | Acquires the lock, writes one pattern with per-agent metadata (`agent_id`, write time, `origin`, `tags`, `reasoning`), releases the lock. `agent_id` is required. `origin` is `agent`, `human` or `system`. Returns the new address or an error if the lock could not be taken in time. **`agent_id` is self-declared and not verified.** |
 | `membox_search` | `cart_id`, `query`, `top_k=10`, `agent_id=""` | read | allowed | Searches without blocking on the write lock. Results carry the per-pattern Membox metadata, so a consumer can see who wrote what. `agent_id` here is advisory and currently has no audit effect. |
-| `membox_acquire_lock` | `cart_id`, `agent_id`, `timeout_ms=5000` | process | allowed | Takes the write lock manually, for several writes in sequence. Most callers should use `membox_imprint`, which acquires, writes and releases as one operation. |
-| `membox_release_lock` | `cart_id`, `agent_id` | process | allowed | Releases the lock. Only the current holder may release it. |
+| `membox_acquire_lock` | `cart_id`, `agent_id`, `timeout_ms=5000` | process | **refused** | Takes the write lock manually, for several writes in sequence. Most callers should use `membox_imprint`, which acquires, writes and releases as one operation. |
+| `membox_release_lock` | `cart_id`, `agent_id` | process | **refused** | Releases the lock. Only the current holder may release it. |
 | `membox_lock_holder` | `cart_id` | read | allowed | The `agent_id` holding the lock, or `(idle)`. |
 | `membox_status` | `cart_id` | read | allowed | Lock state, per-agent write counts, pattern count and the recent write log. The write log is an in-memory ring buffer capped at 100 entries per cart and does not survive a restart or an unmount. |
 

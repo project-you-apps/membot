@@ -24,6 +24,15 @@ What read-only means here: no cartridge and no file outside Membot's own bookkee
     tool itself), and refused on a public server without a key, where one anonymous caller could
     otherwise unmount or replace what everyone else is searching.
   - WRITE tools change a cart or a file. Refused whenever the server is read-only.
+
+THREE MODES (2026-12-30, Andy's ruling; 0.9.0):
+  - no flag (the default): carts are read-only; notes and a seat's own state are allowed, so a
+    local agent can leave a "why" without turning on cart writes. Forcing --writable just to
+    comment would mean unlocking the dangerous thing to do the safe one.
+  - --read-only, typed on purpose: STRICT. Nothing is written, notes and seat state included. The
+    flag now asserts what it says; before 0.9.0 it was the default and was never read.
+  - --writable: everything is allowed (path tools still checked against the cartridge folders).
+  A public server without a key is strict whatever the flags say, on MCP and HTTP alike.
 """
 from __future__ import annotations
 
@@ -64,13 +73,16 @@ WRITE = frozenset({
 CLASSIFIED = READ | NOTE_AND_SEAT | POOL_AND_PATH | WRITE
 
 
-def refusal(tool: str, *, read_only: bool, public_keyless: bool) -> str | None:
+def refusal(tool: str, *, read_only: bool, public_keyless: bool,
+            strict: bool = False) -> str | None:
     """Why `tool` may not run on this server, or None if it may.
 
     `read_only`: the server was started without --writable.
     `public_keyless`: HTTP, bound to a non-loopback address, and no MEMBOT_API_KEY, so every
     caller is anonymous. (Membot refuses to start writable in that state, so it is always
     read-only too.)
+    `strict`: --read-only was typed on purpose, so nothing is written, notes included.
+    (Membot refuses to start with --read-only and --writable together.)
     """
     if tool in READ:
         return None
@@ -79,6 +91,10 @@ def refusal(tool: str, *, read_only: bool, public_keyless: bool) -> str | None:
                 f"so only searching and reading are offered.")
     if not read_only:
         return None
+    if tool in NOTE_AND_SEAT and strict:
+        return (f"'{tool}' writes Membot's own notes or a seat's state, and this server was "
+                f"started with --read-only, which writes nothing. Start it without --read-only "
+                f"to allow notes (carts stay read-only), or with --writable.")
     if tool in NOTE_AND_SEAT or tool in POOL_AND_PATH:
         return None
     if tool in WRITE:

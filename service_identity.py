@@ -59,7 +59,14 @@ SERVICE_NAME = "membot"
 # a field added to or removed from a response, a semantic change to one. Not a
 # release version and not maintained per commit -- `code_digest` is what
 # identifies a build. This only tells a client which shapes to expect.
-CONTRACT_VERSION = "2026-11-15"
+CONTRACT_VERSION = "2026-12-30"   # was 2026-11-15; added `version` (0.9.0). Nothing removed.
+
+# The RELEASE version, the one a person quotes ("fixed in 0.9.0") and the one the git tag
+# carries (v0.9.0). Bumped by hand at a release, in this one place, so the tag and what a
+# running server reports cannot disagree. Pre-1.0 on purpose: 1.0.0 is the public launch,
+# once the launch list is closed. Different from CONTRACT_VERSION (response shapes) and
+# from code_digest (which exact files are running).
+VERSION = "0.9.0"
 
 _cache: dict | None = None
 
@@ -156,6 +163,7 @@ def service_block(role: str, **extra) -> dict:
         rev, dirty = git_rev(here)
         _cache = {
             "name": SERVICE_NAME,
+            "version": VERSION,
             "contract_version": CONTRACT_VERSION,
             "code_digest": digest,
             "code_files": n_files,
@@ -174,7 +182,8 @@ def service_block(role: str, **extra) -> dict:
 def describe(role: str, **extra) -> str:
     """One line for a boot log. ASCII only -- this prints to a cp1252 console."""
     b = service_block(role, **extra)
-    bits = [f"{b['name']}/{role}", f"contract={b['contract_version']}",
+    bits = [f"{b['name']}/{role}", f"version={b['version']}",
+            f"contract={b['contract_version']}",
             f"code={b['code_digest'] or 'unknown'}({b['code_files']} files)"]
     if b["git_rev"]:
         bits.append(f"git={b['git_rev']}" + ("-dirty" if b["git_dirty"] else ""))

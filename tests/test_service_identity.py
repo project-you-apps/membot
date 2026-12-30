@@ -145,8 +145,8 @@ check("membot_server reports it on /api/status",
       'service_identity.service_block(\n                "mcp-server"' in srv
       or 'service_identity.service_block("mcp-server"' in srv)
 check("membot_server logs it at boot", 'service_identity.describe(' in srv)
-check("get_status reports a build id (AGENTS.md section 5 promises a version)",
-      "f\"Service: {svc['name']}/{svc['role']} \"" in srv)
+check("get_status reports a build id and the release version (AGENTS.md section 5 promises a version)",
+      "f\"Service: {svc['name']}/{svc['role']} version={svc['version']} \"" in srv)
 check("the bridge imports it", "import service_identity" in brg)
 check("the bridge reports role=rest-bridge",
       "'rest-bridge'" in brg or '"rest-bridge"' in brg)

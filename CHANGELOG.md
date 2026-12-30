@@ -5,6 +5,28 @@ README's "Recent fixes worth pulling" tells the longer story behind the importan
 
 ⛔ marks a fix for something that could lose data or leave a server more open than it looked.
 
+## 0.9.0 (2026-12-30)
+- **Membot has a version number.** `0.9.0` is reported by `get_status`, `/api/status`,
+  `/v1/version` and `/v1/health`, and the git tag `v0.9.0` marks this commit. It sits in one place
+  (`service_identity.VERSION`) so the tag and a running server cannot disagree. 1.0.0 will be the
+  public launch. The `/v1` contract version moves to `2026-12-30`: one field (`version`) added,
+  nothing removed.
+- ⛔ **`POST /v1/notes` now follows the read-only gate.** The 12-29 gate sat in front of MCP tool
+  calls only, and this HTTP route called the note tool directly, so on a public server without a
+  key an anonymous caller could still add notes over HTTP, although the entry below says notes
+  are refused there. Found by Dmitry Sergeev reading the 12-29 fix. Every other HTTP route that
+  writes was checked the same way and already refused.
+- ⛔ **`--read-only` now means what it says.** It used to be the default and was never read, so a
+  service started with `--read-only --writable` ran writable without a word. Now there are three
+  modes, and `get_status` names the one a server is in:
+  - no flag (the default): carts are read-only; notes and a seat's own state are allowed, as before;
+  - `--read-only`: nothing is written, not even notes or a seat's state;
+  - `--writable`: writes allowed.
+  `--read-only` together with `--writable` refuses to start (exit code 6). A public server without
+  a key stays search-and-read only, over MCP and HTTP alike.
+- Test: `tests/test_read_only_modes.py` (21 checks, including that nothing on disk changes under
+  `--read-only` after searches, reads and pool mounts).
+
 ## 2026-12-29
 - ⛔ **Read-only mode now blocks every tool that writes, in one place** (GitHub issue #13, a
   private report by Dmitry Sergeev, found with mcp-scanner). Before this, a read-only server

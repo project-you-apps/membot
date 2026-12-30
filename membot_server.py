@@ -485,6 +485,8 @@ _sessions: dict[str, dict] = {}
 # Global config (not per-session)
 _server_config = {
     "read_only": False,
+    # --read-only typed on purpose: nothing is written, notes included (readonly_gate.py, 0.9.0).
+    "strict_read_only": False,
 }
 
 
@@ -3787,6 +3789,8 @@ async def rest_status(request: Request) -> JSONResponse:
             "search_mode": "hamming+embedding" if (state.get("has_embeddings") and state["binary_corpus"] is not None) else "hamming-only" if state["binary_corpus"] is not None else "embedding" if state.get("has_embeddings") else "none",
             "session_id": sid,
             "read_only": _server_config.get("read_only", False),
+            # read_only alone cannot say whether notes are allowed (0.9.0 has three modes).
+            "writes": _write_mode_label(),
             "hostname": socket.gethostname(),
             # Shared cart pool (2026-10-18). Reported so the saving is OBSERVABLE in
             # production rather than inferred: sessions climbing while shared_carts
@@ -4377,6 +4381,12 @@ async def v1_notes(request: Request) -> JSONResponse:
     # gate goes after the method check rather than at the top of the route.
     if request.method == "POST":
         refusal = _refuse_browser_write(request)
+        if refusal is not None:
+            return refusal
+        # ⛔ The MCP gate never sees this route, so it asks the same rule itself (2026-12-30,
+        #   Dmitry Sergeev's follow-up to issue #13): refused on a public server without a key
+        #   and on a server started with --read-only.
+        refusal = _rest_gate_refusal("note_add")
         if refusal is not None:
             return refusal
     try:
@@ -11512,8 +11522,9 @@ def get_status(session_id: str = "") -> str:
     # sent when something is already wrong.
     svc = service_identity.service_block("mcp-server")
     return (
-        f"Service: {svc['name']}/{svc['role']} "
+        f"Service: {svc['name']}/{svc['role']} version={svc['version']} "
         f"contract={svc['contract_version']} code={svc['code_digest'] or 'unknown'} | "
+        f"Writes: {_write_mode_label()} | "
         f"Cartridge: {cart}{modified}{freshness} | "
         f"Memories: {n}/{MAX_ENTRIES} | "
         f"Embedding dim: {dim} | "
@@ -11854,14 +11865,10 @@ def install_read_only_gate(public_keyless: bool = False) -> None:
     from fastmcp.server.middleware import Middleware
     from fastmcp.exceptions import ToolError
 
-    def _why(name: str) -> str | None:
-        return _rog.refusal(name, read_only=bool(_server_config.get("read_only")),
-                            public_keyless=bool(_server_config.get("public_keyless")))
-
     class ReadOnlyGate(Middleware):
         async def on_call_tool(self, context, call_next):
             name = getattr(context.message, "name", "") or ""
-            why = _why(name)
+            why = _gate_refusal(name)
             if why:
                 log.warning(f"read-only gate refused tool {name!r}")
                 raise ToolError(why)
@@ -11871,10 +11878,45 @@ def install_read_only_gate(public_keyless: bool = False) -> None:
             tools = await call_next(context)
             if not _server_config.get("public_keyless"):
                 return tools
-            return [t for t in tools if _why(getattr(t, "name", "")) is None]
+            return [t for t in tools if _gate_refusal(getattr(t, "name", "")) is None]
 
     mcp.add_middleware(ReadOnlyGate())
     _server_config["_read_only_gate_installed"] = True
+
+
+def _write_mode_label() -> str:
+    """What this server will write, in a few words, for get_status and /api/status."""
+    if _server_config.get("public_keyless"):
+        return "none (public server without a key: search and read only)"
+    if not _server_config.get("read_only"):
+        return "writable"
+    if _server_config.get("strict_read_only"):
+        return "none (--read-only: not even notes)"
+    return "notes only (carts read-only)"
+
+
+def _gate_refusal(tool: str) -> str | None:
+    """The read-only gate's answer for `tool` under the LIVE config. One rule, two doors.
+
+    ⛔ WHY THIS IS A FUNCTION AND NOT INSIDE THE MIDDLEWARE (2026-12-30, Dmitry Sergeev's
+      follow-up to issue #13): the middleware only sees MCP tool calls. POST /v1/notes calls
+      note_add directly, so on a public server without a key an anonymous caller could still add
+      notes over HTTP while the changelog said they were refused. Any HTTP route that calls a
+      gated tool's function must ask this first (see _rest_gate_refusal).
+    """
+    return _rog.refusal(tool, read_only=bool(_server_config.get("read_only")),
+                        public_keyless=bool(_server_config.get("public_keyless")),
+                        strict=bool(_server_config.get("strict_read_only")))
+
+
+def _rest_gate_refusal(tool: str):
+    """A 403 JSONResponse if the read-only gate refuses `tool` here, else None."""
+    why = _gate_refusal(tool)
+    if not why:
+        return None
+    log.warning(f"read-only gate refused {tool!r} over HTTP")
+    return JSONResponse({"status": "refused", "reason": "read_only", "error": why},
+                        status_code=403, headers=_cors_headers())
 
 
 def _setup_http_middleware(api_key: str | None):
@@ -13930,10 +13972,16 @@ if __name__ == "__main__":
                              "the server will refuse to start.")
     parser.add_argument("--port", type=int, default=8000,
                         help="HTTP port (default: 8000)")
-    parser.add_argument("--read-only", action="store_true", default=True,
-                        help="Disable memory_store and save_cartridge (default: on)")
+    # ⛔ --read-only used to be `default=True` and was never read, so `--read-only --writable`
+    #   started WRITABLE without a word (SECURITY-DEFAULTS.md, item 1). Since 0.9.0 it is an
+    #   assertion: typed, it means nothing is written; with --writable, the server refuses to start.
+    parser.add_argument("--read-only", action="store_true", default=False,
+                        help="Strictly read-only: nothing is written, not even notes or a "
+                             "seat's state. Without any flag, carts are read-only and notes "
+                             "are allowed.")
     parser.add_argument("--writable", action="store_true",
-                        help="Enable memory_store and save_cartridge (override read-only)")
+                        help="Enable writes: memory_store, save_cartridge, cart creation. "
+                             "Cannot be combined with --read-only.")
     parser.add_argument("--mount", type=str, default=None,
                         help="Auto-mount a cartridge on startup (creates empty cart if not found)")
     parser.add_argument("--max-concurrent-searches", type=int, default=None,
@@ -13963,7 +14011,17 @@ if __name__ == "__main__":
                              "of the host is not un-gated to accommodate it.")
     args = parser.parse_args()
 
+    if args.read_only and args.writable:
+        # Two flags that contradict each other. Picking one silently is how the old default
+        # started a "read-only" unit file writable, so neither wins: say so and stop.
+        log.error("REFUSING TO START: --read-only and --writable contradict each other.")
+        log.error("  --read-only   nothing is written, not even notes")
+        log.error("  --writable    carts and files may be written")
+        log.error("  (no flag)     carts read-only, notes allowed")
+        log.error("  Pick one.")
+        sys.exit(6)
     _server_config["read_only"] = not args.writable
+    _server_config["strict_read_only"] = bool(args.read_only)
     # Recorded so /api/status can report what this process is ACTUALLY serving on.
     # ⛔ Without these the service block would report None for all three and still
     # look authoritative, which is the failure the block exists to prevent. On stdio
@@ -14049,9 +14107,13 @@ if __name__ == "__main__":
     else:
         _report_warm(embed.warm_at_startup())
 
-    if _server_config["read_only"]:
-        log.info("READ-ONLY mode (default): every tool that writes a cart or a file is refused "
-                 "(readonly_gate.py). Use --writable to enable.")
+    if _server_config["strict_read_only"]:
+        log.info("READ-ONLY mode (--read-only, strict): nothing is written, not even notes or "
+                 "a seat's state (readonly_gate.py).")
+    elif _server_config["read_only"]:
+        log.info("CARTS READ-ONLY (default): every tool that writes a cart or a file is refused "
+                 "(readonly_gate.py); notes and a seat's state are allowed. --read-only refuses "
+                 "those too; --writable enables writes.")
     else:
         log.info("WRITABLE mode: memory_store and save_cartridge enabled")
     log.info(f"Cartridge dirs: {CARTRIDGE_DIRS}")

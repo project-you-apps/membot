@@ -20,7 +20,7 @@ is correct.
 | `--host` | `127.0.0.1` | HTTP bind address. Loopback by default, so a fresh install is not reachable from the network. `localhost` and `localhost.localdomain` are recognized as loopback alongside numeric addresses. |
 | `--port` | `8000` | HTTP port. |
 | `--writable` | off | Enables `memory_store`, `save_cartridge` and `subcart_export`. |
-| `--read-only` | on | **Has no effect.** It is declared with `default=True` while the server computes its mode as `read_only = not args.writable`, so read-only is the default whether you pass this flag or not, and passing it does not override `--writable`. It is accepted for backward compatibility; `--writable` is the only control. |
+| `--read-only` | off | **Strict read-only: nothing is written, not even notes or a seat's state.** Without either flag, carts are read-only and notes are allowed. Combined with `--writable` the server refuses to start (exit 6). Before 0.9.0 this flag was on by default and had no effect. |
 | `--mount <name>` | none | Auto-mount a cart at startup into the default session. **Creates an empty cart if the name does not exist.** If the cart fails its manifest integrity check the server logs the failure and exits with status 3; if the cart can be neither found nor created it exits with status 4. |
 | `--allow-unverified-mount` | off | Start anyway when the `--mount` cart fails its integrity check. The failure is still logged at ERROR. Use only for a known-stale manifest on a cart you trust. |
 | `--max-concurrent-searches <n>` | half the core count, clamped to 2–8 | Ceiling on simultaneous searches. Callers past the ceiling wait up to 20 seconds and are then told the server is busy. |
@@ -153,9 +153,10 @@ Four things to know about it before you deploy it unchanged:
    only and is not reachable from other machines. That is a sensible default behind a
    reverse proxy on the same host; if you expect it to serve the network directly, it
    will appear to be down.
-2. **`--read-only` in the `ExecStart` line does nothing** (see the flag table above).
-   The server is read-only because `--writable` is absent, not because of that flag.
-   Removing `--read-only` changes nothing; adding `--writable` is what makes it writable.
+2. **`--read-only` in the `ExecStart` line makes it strictly read-only** (from 0.9.0; see the
+   flag table above): nothing is written, not even notes. That suits a public demo. Remove
+   it to allow notes while carts stay read-only; adding `--writable` as well would make the
+   server refuse to start. Before 0.9.0 this flag did nothing.
 3. **It runs as `root`.** For a regulated deployment, create a dedicated service account
    that owns `/opt/membot` and the cart directory, and set `User=` to it. Nothing in
    Membot needs privileged ports or root-owned paths.
