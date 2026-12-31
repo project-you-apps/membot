@@ -26,6 +26,9 @@ README's "Recent fixes worth pulling" tells the longer story behind the importan
   a key stays search-and-read only, over MCP and HTTP alike.
 - Test: `tests/test_read_only_modes.py` (21 checks, including that nothing on disk changes under
   `--read-only` after searches, reads and pool mounts).
+- New: `docs/REFERENCE-http-api.md`, the HTTP API reference: all 36 routes, the API key, browser
+  writes, read-only, seats, and the refusals that still answer 200. Its status codes were checked
+  against the running server.
 
 ## 2026-12-29
 - ⛔ **Read-only mode now blocks every tool that writes, in one place** (GitHub issue #13, a
